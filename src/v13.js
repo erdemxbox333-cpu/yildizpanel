@@ -1,8 +1,9 @@
 /**
- * Profesyonel IPTV Yönetim Paneli — Cloudflare Workers + D1 (v12.7)
+ * Profesyonel IPTV Yönetim Paneli — Cloudflare Workers + D1 (v13.4)
  * Tam Özellikli: Canlı Kanallar, VOD, M3U/M3U8, Xtream Codes, Stalker/MAG (MAC),
  * Stremio Addon & Manifest Import (Anthology uyumlu), EPG (XMLTV),
- * Kategori Yönetimi, DNS/IP Testi, Otomatik Senkron, Sağlık Taraması ve Raporlar.
+ * Kategori Yönetimi, DNS/IP Testi, Otomatik Senkron, Sağlık Taraması, Raporlar
+ * + Kategori, Canlı Kanal ve VOD Sıralama (sort_order) Desteği.
  */
 
 const DEFAULT_ADMIN_USER = "admin";
@@ -10,7 +11,7 @@ const DEFAULT_ADMIN_PASS = "admin123";
 const SESSION_TTL_SEC = 60 * 60 * 24 * 7;
 
 // =========================================================
-// 1. VERİTABANI ŞEMASI (Otomatik Kurulum)
+// 1. VERİTABANI ŞEMASI (Otomatik Kurulum & Migrasyon)
 // =========================================================
 let schemaReady = false;
 
@@ -42,6 +43,7 @@ async function ensureSchema(db) {
       last_checked TEXT DEFAULT '',
       views INTEGER DEFAULT 0,
       is_vod INTEGER DEFAULT 0,
+      sort_order INTEGER DEFAULT 0,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )`,
     `CREATE TABLE IF NOT EXISTS users (
@@ -104,6 +106,14 @@ async function ensureSchema(db) {
   ];
 
   await db.batch(stmts.map((s) => db.prepare(s)));
+
+  // Mevcut kurulumlarda sort_order kolonu yoksa otomatik ekle
+  try {
+    await db.prepare(`ALTER TABLE channels ADD COLUMN sort_order INTEGER DEFAULT 0`).run();
+  } catch {}
+  try {
+    await db.prepare(`ALTER TABLE categories ADD COLUMN sort_order INTEGER DEFAULT 0`).run();
+  } catch {}
 
   const defaults = [
     ["admin_user", DEFAULT_ADMIN_USER],
@@ -185,6 +195,24 @@ async function getSettingsMap(db) {
   return map;
 }
 
+async function getCategoryOrderMap(db) {
+  const { results } = await db.prepare(`SELECT name, sort_order FROM categories`).all();
+  const map = {};
+  for (const r of results || []) {
+    map[String(r.name || "Genel").trim().toLowerCase()] = Number(r.sort_order || 0);
+  }
+  return map;
+}
+
+function sortCategoriesByOrder(names, catOrderMap) {
+  return [...names].sort((a, b) => {
+    const oa = catOrderMap[String(a || "Genel").trim().toLowerCase()] ?? 0;
+    const ob = catOrderMap[String(b || "Genel").trim().toLowerCase()] ?? 0;
+    if (oa !== ob) return oa - ob;
+    return String(a || "").localeCompare(String(b || ""), "tr");
+  });
+}
+
 async function addLog(db, level, module, message) {
   try {
     await db
@@ -242,7 +270,8 @@ function parseBulkChannels(rawText, format = "auto") {
           backup_url: String(row.backup_url || "").trim(),
           logo: String(row.logo || row.stream_icon || row.poster || "").trim(),
           epg_id: String(row.epg_id || row.tvg_id || "").trim(),
-          is_vod: row.is_vod ? 1 : 0
+          is_vod: row.is_vod ? 1 : 0,
+          sort_order: Number(row.sort_order || 0)
         });
       });
       return { items, skipped };
@@ -282,7 +311,8 @@ function parseBulkChannels(rawText, format = "auto") {
       backup_url: "",
       logo: "",
       epg_id: "",
-      is_vod: 0
+      is_vod: 0,
+      sort_order: 0
     });
   });
 
@@ -516,7 +546,7 @@ export default {
     if (path === "/stremio/manifest.json") {
       return json({
         id: "org.popescu.iptv",
-        version: "1.2.7",
+        version: "1.3.4",
         name: "popescu IPTV",
         description: "popescu Cloudflare Workers + D1 Canlı TV & VOD Eklentisi",
         resources: ["catalog", "stream"],
@@ -535,7 +565,14 @@ export default {
 
     if (path.startsWith("/stremio/catalog/tv/popescu_live")) {
       const { results } = await db
-        .prepare(`SELECT id, name, logo, group_name FROM channels WHERE is_active = 1 AND is_vod = 0 ORDER BY group_name, name LIMIT 1000`)
+        .prepare(`
+          SELECT c.id, c.name, c.logo, c.group_name
+          FROM channels c
+          LEFT JOIN categories cat ON cat.name = c.group_name
+          WHERE c.is_active = 1 AND c.is_vod = 0
+          ORDER BY COALESCE(cat.sort_order, 0) ASC, c.group_name ASC, COALESCE(c.sort_order, 0) ASC, c.name ASC
+          LIMIT 1000
+        `)
         .all();
       const metas = (results || []).map((c) => ({
         id: `popescu:${c.id}`,
@@ -565,11 +602,11 @@ export default {
     // -------------------------------------------------------
     if (path === "/xmltv.php" || path === "/epg.xml") {
       const { results: chans } = await db
-        .prepare(`SELECT id, name, logo, epg_id FROM channels WHERE is_active = 1 AND is_vod = 0 ORDER BY name LIMIT 2000`)
+        .prepare(`SELECT id, name, logo, epg_id FROM channels WHERE is_active = 1 AND is_vod = 0 ORDER BY COALESCE(sort_order, 0) ASC, name ASC LIMIT 2000`)
         .all();
       const lines = [
         `<?xml version="1.0" encoding="UTF-8"?>`,
-        `<tv generator-info-name="popescu-iptv-v12.7">`
+        `<tv generator-info-name="popescu-iptv-v13.4">`
       ];
       for (const ch of chans || []) {
         const cid = escapeXml(ch.epg_id || `popescu.${ch.id}`);
@@ -588,7 +625,7 @@ export default {
     }
 
     // -------------------------------------------------------
-    // E. M3U / M3U8 ÇIKTISI
+    // E. M3U / M3U8 ÇIKTISI (Kategori ve Kanal Sırasına Göre)
     // -------------------------------------------------------
     const customM3uMatch = path.match(/^\/list\/([^/]+)\.m3u8?$/);
     if (path === "/playlist.m3u" || path === "/get.php" || customM3uMatch) {
@@ -632,7 +669,13 @@ export default {
       }
 
       const { results } = await db
-        .prepare(`SELECT * FROM channels WHERE is_active = 1 ${includeVod ? "" : "AND is_vod = 0"} ORDER BY is_vod, group_name, name`)
+        .prepare(`
+          SELECT c.*, COALESCE(cat.sort_order, 0) AS cat_order
+          FROM channels c
+          LEFT JOIN categories cat ON cat.name = c.group_name
+          WHERE c.is_active = 1 ${includeVod ? "" : "AND c.is_vod = 0"}
+          ORDER BY c.is_vod ASC, COALESCE(cat.sort_order, 0) ASC, c.group_name ASC, COALESCE(c.sort_order, 0) ASC, c.name ASC
+        `)
         .all();
 
       const filtered = filterChannelsList(results || [], allowedGroupsStr, channelIdsStr);
@@ -711,7 +754,14 @@ export default {
         const cached = await kvGet(kv, ck);
         if (cached) return new Response(cached, { headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "X-Cache": "HIT-KV" } });
         const { results } = await db
-          .prepare(`SELECT DISTINCT group_name FROM channels WHERE is_active = 1 AND is_vod = 0 ORDER BY group_name`)
+          .prepare(`
+            SELECT c.group_name, COALESCE(cat.sort_order, 0) AS sort_order
+            FROM channels c
+            LEFT JOIN categories cat ON cat.name = c.group_name
+            WHERE c.is_active = 1 AND c.is_vod = 0
+            GROUP BY c.group_name
+            ORDER BY COALESCE(cat.sort_order, 0) ASC, c.group_name ASC
+          `)
           .all();
         const ag = parseCsvList(effAgStr);
         const list = ag.length
@@ -731,11 +781,15 @@ export default {
         const ck = `xt_live_streams:${cver}:${listSlug || "all"}:${direct ? "d" : "p"}:${effAgStr}:${cidsStr}`;
         const cached = await kvGet(kv, ck);
         if (cached) return new Response(cached, { headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "X-Cache": "HIT-KV" } });
+        const catOrderMap = await getCategoryOrderMap(db);
         const { results: rawAll } = await db
-          .prepare(`SELECT * FROM channels WHERE is_active = 1 AND is_vod = 0 ORDER BY id DESC`)
+          .prepare(`SELECT * FROM channels WHERE is_active = 1 AND is_vod = 0 ORDER BY COALESCE(sort_order, 0) ASC, id DESC`)
           .all();
         const filtered = filterChannelsList(rawAll || [], effAgStr, cidsStr);
-        const uniqCats = Array.from(new Set(filtered.map((ch) => ch.group_name || "Genel"))).sort();
+        const uniqCats = sortCategoriesByOrder(
+          Array.from(new Set(filtered.map((ch) => ch.group_name || "Genel"))),
+          catOrderMap
+        );
         const catMap = {};
         uniqCats.forEach((c, i) => { catMap[c] = String(i + 1); });
 
@@ -755,7 +809,14 @@ export default {
 
       if (action === "get_vod_categories") {
         const { results } = await db
-          .prepare(`SELECT DISTINCT group_name FROM channels WHERE is_active = 1 AND is_vod = 1 ORDER BY group_name`)
+          .prepare(`
+            SELECT c.group_name, COALESCE(cat.sort_order, 0) AS sort_order
+            FROM channels c
+            LEFT JOIN categories cat ON cat.name = c.group_name
+            WHERE c.is_active = 1 AND c.is_vod = 1
+            GROUP BY c.group_name
+            ORDER BY COALESCE(cat.sort_order, 0) ASC, c.group_name ASC
+          `)
           .all();
         const ag = parseCsvList(effAgStr);
         const list = ag.length
@@ -769,11 +830,15 @@ export default {
       }
 
       if (action === "get_vod_streams") {
+        const catOrderMap = await getCategoryOrderMap(db);
         const { results: rawAll } = await db
-          .prepare(`SELECT * FROM channels WHERE is_active = 1 AND is_vod = 1 ORDER BY id DESC`)
+          .prepare(`SELECT * FROM channels WHERE is_active = 1 AND is_vod = 1 ORDER BY COALESCE(sort_order, 0) ASC, id DESC`)
           .all();
         const filtered = filterChannelsList(rawAll || [], effAgStr, cidsStr);
-        const uniqCats = Array.from(new Set(filtered.map((ch) => ch.group_name || "Filmler"))).sort();
+        const uniqCats = sortCategoriesByOrder(
+          Array.from(new Set(filtered.map((ch) => ch.group_name || "Filmler"))),
+          catOrderMap
+        );
         const catMap = {};
         uniqCats.forEach((c, i) => { catMap[c] = String(i + 1); });
 
@@ -832,7 +897,13 @@ export default {
 
       if (type === "itv" && action === "get_all_channels") {
         const { results } = await db
-          .prepare(`SELECT id, name, stream_url, logo, group_name FROM channels WHERE is_active = 1 AND is_vod = 0`)
+          .prepare(`
+            SELECT c.id, c.name, c.stream_url, c.logo, c.group_name
+            FROM channels c
+            LEFT JOIN categories cat ON cat.name = c.group_name
+            WHERE c.is_active = 1 AND c.is_vod = 0
+            ORDER BY COALESCE(cat.sort_order, 0) ASC, c.group_name ASC, COALESCE(c.sort_order, 0) ASC, c.id DESC
+          `)
           .all();
         const filtered = filterChannelsList(results || [], macAllowedGroups, macChannelIds);
         return json({
@@ -850,7 +921,14 @@ export default {
 
       if (type === "itv" && action === "get_genres") {
         const { results } = await db
-          .prepare(`SELECT DISTINCT group_name FROM channels WHERE is_active = 1 AND is_vod = 0 ORDER BY group_name`)
+          .prepare(`
+            SELECT c.group_name, COALESCE(cat.sort_order, 0) AS sort_order
+            FROM channels c
+            LEFT JOIN categories cat ON cat.name = c.group_name
+            WHERE c.is_active = 1 AND c.is_vod = 0
+            GROUP BY c.group_name
+            ORDER BY COALESCE(cat.sort_order, 0) ASC, c.group_name ASC
+          `)
           .all();
         const ag = parseCsvList(macAllowedGroups);
         const list = ag.length
@@ -867,7 +945,14 @@ export default {
 
       if (type === "vod" && action === "get_categories") {
         const { results } = await db
-          .prepare(`SELECT DISTINCT group_name FROM channels WHERE is_active = 1 AND is_vod = 1 ORDER BY group_name`)
+          .prepare(`
+            SELECT c.group_name, COALESCE(cat.sort_order, 0) AS sort_order
+            FROM channels c
+            LEFT JOIN categories cat ON cat.name = c.group_name
+            WHERE c.is_active = 1 AND c.is_vod = 1
+            GROUP BY c.group_name
+            ORDER BY COALESCE(cat.sort_order, 0) ASC, c.group_name ASC
+          `)
           .all();
         const ag = parseCsvList(macAllowedGroups);
         const list = ag.length
@@ -884,7 +969,13 @@ export default {
 
       if (type === "vod" && action === "get_ordered_list") {
         const { results } = await db
-          .prepare(`SELECT * FROM channels WHERE is_active = 1 AND is_vod = 1 ORDER BY id DESC`)
+          .prepare(`
+            SELECT c.*
+            FROM channels c
+            LEFT JOIN categories cat ON cat.name = c.group_name
+            WHERE c.is_active = 1 AND c.is_vod = 1
+            ORDER BY COALESCE(cat.sort_order, 0) ASC, c.group_name ASC, COALESCE(c.sort_order, 0) ASC, c.id DESC
+          `)
           .all();
         const filtered = filterChannelsList(results || [], macAllowedGroups, macChannelIds);
         return json({
@@ -947,7 +1038,7 @@ export default {
           sql += ` AND (name LIKE ? OR stream_url LIKE ? OR group_name LIKE ?)`;
           params.push(`%${q}%`, `%${q}%`, `%${q}%`);
         }
-        sql += ` ORDER BY id DESC LIMIT 1000`;
+        sql += ` ORDER BY COALESCE(sort_order, 0) ASC, id DESC LIMIT 1000`;
         const { results } = await db.prepare(sql).bind(...params).all();
         return json({ channels: results || [] });
       }
@@ -955,14 +1046,35 @@ export default {
       if (path === "/api/channels" && method === "POST") {
         const b = await req.json();
         await db.prepare(
-          `INSERT INTO channels (name, stream_url, backup_url, logo, group_name, epg_id, custom_headers, is_vod, is_active)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO channels (name, stream_url, backup_url, logo, group_name, epg_id, custom_headers, is_vod, is_active, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           b.name || "Yeni Kanal", b.stream_url || "", b.backup_url || "",
           b.logo || "", b.group_name || "Genel", b.epg_id || "",
-          b.custom_headers || "", b.is_vod ? 1 : 0, b.is_active === 0 ? 0 : 1
+          b.custom_headers || "", b.is_vod ? 1 : 0, b.is_active === 0 ? 0 : 1,
+          Number(b.sort_order || 0)
         ).run();
         await kvBumpVersion(kv);
+        return json({ ok: true });
+      }
+
+      // Kanal / VOD sıralama güncelleme (tekil veya toplu)
+      if (path === "/api/channels/reorder" && method === "POST") {
+        const b = await req.json();
+        if (Array.isArray(b.items) && b.items.length) {
+          const stmts = b.items.map((it) =>
+            db.prepare(`UPDATE channels SET sort_order = ? WHERE id = ?`)
+              .bind(Number(it.sort_order || 0), Number(it.id))
+          );
+          await db.batch(stmts);
+        } else if (b.id !== undefined) {
+          await db.prepare(`UPDATE channels SET sort_order = ? WHERE id = ?`)
+            .bind(Number(b.sort_order || 0), Number(b.id)).run();
+        } else {
+          return json({ ok: false, error: "Geçersiz sıralama verisi" }, 400);
+        }
+        await kvBumpVersion(kv);
+        await addLog(db, "INFO", "SORT", `Kanal/VOD sırası güncellendi`);
         return json({ ok: true });
       }
 
@@ -975,11 +1087,11 @@ export default {
         const id = Number(chMatch[1]);
         const b = await req.json();
         await db.prepare(
-          `UPDATE channels SET name = ?, stream_url = ?, backup_url = ?, logo = ?, group_name = ?, epg_id = ?, is_vod = ?, is_active = ? WHERE id = ?`
+          `UPDATE channels SET name = ?, stream_url = ?, backup_url = ?, logo = ?, group_name = ?, epg_id = ?, is_vod = ?, is_active = ?, sort_order = ? WHERE id = ?`
         ).bind(
           b.name || "Kanal", b.stream_url || "", b.backup_url || "",
           b.logo || "", b.group_name || "Genel", b.epg_id || "",
-          b.is_vod ? 1 : 0, b.is_active === 0 ? 0 : 1, id
+          b.is_vod ? 1 : 0, b.is_active === 0 ? 0 : 1, Number(b.sort_order || 0), id
         ).run();
         await kvBumpVersion(kv);
         await addLog(db, "INFO", "CH", `Kanal güncellendi #${id}: ${b.name}`);
@@ -1082,8 +1194,8 @@ export default {
         for (let i = 0; i < toInsert.length; i += 50) {
           const chunk = toInsert.slice(i, i + 50);
           await db.batch(chunk.map((c) =>
-            db.prepare(`INSERT INTO channels (name, stream_url, backup_url, logo, group_name, epg_id, is_vod, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`)
-              .bind(c.name, c.stream_url, c.backup_url || "", c.logo || "", c.group_name, c.epg_id || "", c.is_vod ? 1 : 0)
+            db.prepare(`INSERT INTO channels (name, stream_url, backup_url, logo, group_name, epg_id, is_vod, is_active, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`)
+              .bind(c.name, c.stream_url, c.backup_url || "", c.logo || "", c.group_name, c.epg_id || "", c.is_vod ? 1 : 0, Number(c.sort_order || 0))
           ));
         }
         await kvBumpVersion(kv);
@@ -1252,12 +1364,33 @@ export default {
                  COUNT(*) AS count,
                  SUM(CASE WHEN c.is_active=1 THEN 1 ELSE 0 END) AS active_count,
                  MAX(CASE WHEN c.is_vod=1 THEN 1 ELSE 0 END) AS has_vod,
-                 COALESCE(cat.default_dns, '') AS default_dns
+                 COALESCE(cat.default_dns, '') AS default_dns,
+                 COALESCE(cat.sort_order, 0) AS sort_order
           FROM channels c
           LEFT JOIN categories cat ON cat.name = c.group_name
-          GROUP BY c.group_name ORDER BY count DESC
+          GROUP BY c.group_name
+          ORDER BY COALESCE(cat.sort_order, 0) ASC, c.group_name ASC
         `).all();
         return json({ categories: results || [] });
+      }
+
+      if (path === "/api/categories/reorder" && method === "POST") {
+        const b = await req.json();
+        if (Array.isArray(b.items) && b.items.length) {
+          const stmts = b.items.map((it) =>
+            db.prepare(`INSERT INTO categories (name, sort_order) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET sort_order = excluded.sort_order`)
+              .bind(String(it.name || "").trim(), Number(it.sort_order || 0))
+          );
+          await db.batch(stmts);
+        } else if (b.name) {
+          await db.prepare(`INSERT INTO categories (name, sort_order) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET sort_order = excluded.sort_order`)
+            .bind(String(b.name).trim(), Number(b.sort_order || 0)).run();
+        } else {
+          return json({ ok: false, error: "Geçersiz sıralama verisi" }, 400);
+        }
+        await kvBumpVersion(kv);
+        await addLog(db, "INFO", "CATS", `Kategori sırası güncellendi`);
+        return json({ ok: true });
       }
 
       if (path === "/api/categories/bulk" && method === "POST") {
@@ -1278,6 +1411,8 @@ export default {
           await db.prepare(`DELETE FROM channels WHERE group_name = ?`).bind(name).run();
         } else if (action === "set_dns") {
           await db.prepare(`INSERT INTO categories (name, default_dns) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET default_dns = excluded.default_dns`).bind(name, String(b.target || "").trim()).run();
+        } else if (action === "set_order") {
+          await db.prepare(`INSERT INTO categories (name, sort_order) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET sort_order = excluded.sort_order`).bind(name, Number(b.target || 0)).run();
         } else if (action === "mark_vod") {
           await db.prepare(`UPDATE channels SET is_vod = 1 WHERE group_name = ?`).bind(name).run();
         } else if (action === "mark_live") {
@@ -1318,6 +1453,7 @@ export default {
 
       if (path === "/api/backup/export" && method === "GET") {
         const channels = (await db.prepare(`SELECT * FROM channels`).all()).results || [];
+        const categories = (await db.prepare(`SELECT * FROM categories`).all()).results || [];
         const users = (await db.prepare(`SELECT * FROM users`).all()).results || [];
         const settings = (await db.prepare(`SELECT * FROM settings`).all()).results || [];
         const custom_lists = (await db.prepare(`SELECT * FROM custom_lists`).all()).results || [];
@@ -1325,8 +1461,9 @@ export default {
         const epg_sources = (await db.prepare(`SELECT * FROM epg_sources`).all()).results || [];
         return json({
           exported_at: new Date().toISOString(),
-          version: "v12_7",
+          version: "v13_4",
           channels,
+          categories,
           users,
           settings,
           custom_lists,
@@ -1342,6 +1479,7 @@ export default {
         if (b.replaceAll) {
           await db.batch([
             db.prepare(`DELETE FROM channels`),
+            db.prepare(`DELETE FROM categories`),
             db.prepare(`DELETE FROM users`),
             db.prepare(`DELETE FROM custom_lists`),
             db.prepare(`DELETE FROM sync_sources`),
@@ -1349,12 +1487,18 @@ export default {
           ]);
         }
         let cCount = 0, uCount = 0, lCount = 0;
+        if (Array.isArray(b.categories)) {
+          for (const cat of b.categories) {
+            await db.prepare(`INSERT INTO categories (name, sort_order, default_dns) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET sort_order=excluded.sort_order, default_dns=excluded.default_dns`)
+              .bind(cat.name, Number(cat.sort_order || 0), cat.default_dns || "").run();
+          }
+        }
         if (Array.isArray(b.channels)) {
           for (let i = 0; i < b.channels.length; i += 50) {
             const chunk = b.channels.slice(i, i + 50);
             await db.batch(chunk.map((c) =>
-              db.prepare(`INSERT INTO channels (name, stream_url, backup_url, logo, group_name, epg_id, custom_headers, is_active, is_vod) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-                .bind(c.name || "Kanal", c.stream_url || "", c.backup_url || "", c.logo || "", c.group_name || "Genel", c.epg_id || "", c.custom_headers || "", c.is_active === 0 ? 0 : 1, c.is_vod ? 1 : 0)
+              db.prepare(`INSERT INTO channels (name, stream_url, backup_url, logo, group_name, epg_id, custom_headers, is_active, is_vod, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+                .bind(c.name || "Kanal", c.stream_url || "", c.backup_url || "", c.logo || "", c.group_name || "Genel", c.epg_id || "", c.custom_headers || "", c.is_active === 0 ? 0 : 1, c.is_vod ? 1 : 0, Number(c.sort_order || 0))
             ));
             cCount += chunk.length;
           }
@@ -1456,7 +1600,7 @@ function adminHtml() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>popescu v12.7 — IPTV Kontrol Paneli</title>
+<title>popescu v13.4 — IPTV Kontrol Paneli</title>
 <style>
   :root {
     --bg: #0b0d0e; --bg-panel: #111416; --card: #15191c; --card-2: #191e22;
@@ -1513,10 +1657,12 @@ function adminHtml() {
   .card h3 { font-size: 14px; font-weight: 600; margin-bottom: 12px; color: #e6ece8; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
   input, select, textarea { background: #0d1012; border: 1px solid var(--border); color: var(--text); padding: 9px 12px; border-radius: 10px; font-size: 12.5px; outline: none; }
+  .sort-input { width: 72px; text-align: center; padding: 5px 6px; font-weight: 700; color: var(--lime); }
   button.btn { background: var(--lime); color: var(--lime-dark); border: none; padding: 8px 15px; border-radius: 99px; cursor: pointer; font-size: 12.5px; font-weight: 700; }
   button.btn.sec { background: #1c2226; border: 1px solid var(--border); color: var(--text); font-weight: 500; }
   button.btn.ok { background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.35); }
   button.btn.danger { background: var(--err-bg); color: #ff6b81; border: 1px solid rgba(255,77,109,.35); }
+  button.btn.sm { padding: 4px 8px; font-size: 11px; }
   code.endpoint { background: #0d1012; border: 1px solid var(--border); padding: 8px 12px; border-radius: 10px; font-size: 12px; color: #b8ff2c; word-break: break-all; flex: 1; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); }
@@ -1541,7 +1687,7 @@ function adminHtml() {
       <div class="logo-badge">P</div>
       <div>
         <div style="font-size:20px;font-weight:700">popescu</div>
-        <div style="font-size:11px;color:var(--muted)">IPTV Yönetim Paneli v12.7</div>
+        <div style="font-size:11px;color:var(--muted)">IPTV Yönetim Paneli v13.4</div>
       </div>
     </div>
     <input id="loginUser" placeholder="Kullanıcı adı" value="admin">
@@ -1581,7 +1727,7 @@ function adminHtml() {
       <button class="nav-btn" data-tab="logs" type="button">Logs & Reports</button>
     </div>
     <div class="admin-mini">
-      <div><b>Admin</b><div style="color:var(--muted);font-size:10px">v12.7 · D1 + KV</div></div>
+      <div><b>Admin</b><div style="color:var(--muted);font-size:10px">v13.4 · D1 + KV</div></div>
       <button class="btn sec" style="padding:5px 10px;font-size:11px" id="logoutBtn" type="button">Çıkış</button>
     </div>
   </aside>
@@ -1653,6 +1799,7 @@ function adminHtml() {
         <div class="card">
           <div class="row">
             <input id="chSearch" placeholder="Kanal, URL veya kategori ara..." style="flex:1;min-width:220px">
+            <button class="btn ok" id="saveChOrderBtn" type="button">Sıralamayı Kaydet</button>
             <button class="btn sec" id="healthBtn" type="button">Sağlık Taraması</button>
             <button class="btn danger" id="bulkDelBtn" type="button">Seçilenleri Sil</button>
           </div>
@@ -1662,10 +1809,11 @@ function adminHtml() {
             <input id="newChBackup" placeholder="Yedek URL (opsiyonel)">
             <input id="newChGroup" placeholder="Kategori" value="Genel" style="width:130px">
             <input id="newChEpg" placeholder="EPG ID (opsiyonel)" style="width:130px">
+            <input id="newChOrder" type="number" value="0" placeholder="Sıra" style="width:80px" title="Sıra numarası">
             <button class="btn" id="addChBtn" type="button">+ Ekle</button>
           </div>
           <table>
-            <thead><tr><th><input type="checkbox" id="chkAll"></th><th>Durum</th><th>Kanal</th><th>Kategori</th><th>EPG ID</th><th>Son HTTP</th><th>İzlenme</th></tr></thead>
+            <thead><tr><th><input type="checkbox" id="chkAll"></th><th>Sıra</th><th>Durum</th><th>Kanal</th><th>Kategori</th><th>EPG ID</th><th>Son HTTP</th><th>İzlenme</th></tr></thead>
             <tbody id="chTable"></tbody>
           </table>
         </div>
@@ -1678,9 +1826,11 @@ function adminHtml() {
             <input id="newVodName" placeholder="Film / Dizi Adı">
             <input id="newVodUrl" placeholder="VOD URL (.mp4 veya .m3u8)" style="flex:1;min-width:240px">
             <input id="newVodGroup" placeholder="Kategori" value="Filmler">
+            <input id="newVodOrder" type="number" value="0" placeholder="Sıra" style="width:80px" title="Sıra numarası">
             <button class="btn" id="addVodBtn" type="button">+ VOD Ekle</button>
+            <button class="btn ok" id="saveVodOrderBtn" type="button">Sıralamayı Kaydet</button>
           </div>
-          <table><thead><tr><th>Ad</th><th>Kategori</th><th>Kaynak URL</th></tr></thead><tbody id="vodTable"></tbody></table>
+          <table><thead><tr><th>Sıra</th><th>Ad</th><th>Kategori</th><th>Kaynak URL</th></tr></thead><tbody id="vodTable"></tbody></table>
         </div>
       </section>
 
@@ -1775,7 +1925,11 @@ function adminHtml() {
       <section id="tab-cats" class="hidden">
         <div class="page-title" style="margin-bottom:12px">Kategori Yöneticisi & Toplu İşlemler</div>
         <div class="card">
-          <table><thead><tr><th>Kategori</th><th>Tür</th><th>DNS</th><th>Toplam</th><th>Aktif</th><th>Toplu İşlemler</th></tr></thead><tbody id="catsTable"></tbody></table>
+          <div class="row" style="justify-content:space-between">
+            <div class="page-sub">Küçük sıra numarası daha üstte görünür (M3U, Xtream, Stalker ve Stremio dahil).</div>
+            <button class="btn ok" id="saveCatOrderBtn" type="button">Kategori Sıralamasını Kaydet</button>
+          </div>
+          <table><thead><tr><th>Sıra</th><th>Kategori</th><th>Tür</th><th>DNS</th><th>Toplam</th><th>Aktif</th><th>Toplu İşlemler</th></tr></thead><tbody id="catsTable"></tbody></table>
         </div>
       </section>
 
@@ -1840,7 +1994,7 @@ function adminHtml() {
     </main>
 
     <footer class="footer">
-      <div>Copyright © <b>popescu</b> Cloudflare Workers + D1 (v12.7)</div>
+      <div>Copyright © <b>popescu</b> Cloudflare Workers + D1 (v13.4)</div>
       <div>Stremio Manifest + EPG + KV Edge</div>
     </footer>
   </div>
@@ -2018,31 +2172,51 @@ async function loadChannels(isVod) {
     const tbody = document.getElementById('vodTable'); tbody.innerHTML = '';
     for (const c of (d.channels || [])) {
       const tr = document.createElement('tr');
+      const t0 = document.createElement('td');
+      const oi = document.createElement('input'); oi.type = 'number'; oi.className = 'sort-input vod-order-inp'; oi.dataset.id = String(c.id); oi.value = String(c.sort_order ?? 0);
+      t0.appendChild(oi);
       const t1 = document.createElement('td'); t1.textContent = c.name;
       const t2 = document.createElement('td'); t2.textContent = c.group_name;
       const t3 = document.createElement('td'); t3.textContent = c.stream_url;
-      tr.append(t1, t2, t3); tbody.appendChild(tr);
+      tr.append(t0, t1, t2, t3); tbody.appendChild(tr);
     }
   } else {
     const tbody = document.getElementById('chTable'); tbody.innerHTML = '';
     for (const c of (d.channels || [])) {
       const tr = document.createElement('tr');
       const t0 = document.createElement('td'); const chk = document.createElement('input'); chk.type = 'checkbox'; chk.className = 'ch-chk'; chk.value = String(c.id); t0.appendChild(chk);
+      const tSort = document.createElement('td');
+      const oi = document.createElement('input'); oi.type = 'number'; oi.className = 'sort-input ch-order-inp'; oi.dataset.id = String(c.id); oi.value = String(c.sort_order ?? 0);
+      tSort.appendChild(oi);
       const t1 = document.createElement('td'); const sp = document.createElement('span'); sp.className = c.is_active ? 'pill-ok' : 'pill-err'; sp.textContent = c.is_active ? 'AKTİF' : 'PASİF'; t1.appendChild(sp);
       const t2 = document.createElement('td'); t2.textContent = c.name;
       const t3 = document.createElement('td'); t3.textContent = c.group_name;
       const t4 = document.createElement('td'); t4.textContent = c.epg_id || '-';
       const t5 = document.createElement('td'); t5.textContent = String(c.last_status || '-');
       const t6 = document.createElement('td'); t6.textContent = String(c.views || 0);
-      tr.append(t0, t1, t2, t3, t4, t5, t6); tbody.appendChild(tr);
+      tr.append(t0, tSort, t1, t2, t3, t4, t5, t6); tbody.appendChild(tr);
     }
+  }
+}
+
+async function saveChannelOrder(isVod) {
+  const sel = isVod ? '.vod-order-inp' : '.ch-order-inp';
+  const items = Array.from(document.querySelectorAll(sel)).map(inp => ({
+    id: Number(inp.dataset.id),
+    sort_order: Number(inp.value || 0)
+  }));
+  if (!items.length) return alert('Kaydedilecek satır yok.');
+  const res = await api('/api/channels/reorder', { method: 'POST', body: JSON.stringify({ items }) });
+  if (res.ok) {
+    alert((isVod ? 'VOD' : 'Kanal') + ' sıralaması kaydedildi!');
+    loadChannels(isVod);
   }
 }
 
 async function addChannel(isVod) {
   const body = isVod
-    ? { name: newVodName.value, stream_url: newVodUrl.value, group_name: newVodGroup.value, is_vod: 1 }
-    : { name: newChName.value, stream_url: newChUrl.value, backup_url: newChBackup.value, group_name: newChGroup.value, epg_id: newChEpg.value, is_vod: 0 };
+    ? { name: newVodName.value, stream_url: newVodUrl.value, group_name: newVodGroup.value, sort_order: Number(newVodOrder.value || 0), is_vod: 1 }
+    : { name: newChName.value, stream_url: newChUrl.value, backup_url: newChBackup.value, group_name: newChGroup.value, epg_id: newChEpg.value, sort_order: Number(newChOrder.value || 0), is_vod: 0 };
   await api('/api/channels', { method: 'POST', body: JSON.stringify(body) });
   loadChannels(isVod);
 }
@@ -2153,6 +2327,9 @@ async function loadCats() {
   for (const c of (d.categories || [])) {
     const tr = document.createElement('tr');
     const name = String(c.name || '');
+    const tdSort = document.createElement('td');
+    const oi = document.createElement('input'); oi.type = 'number'; oi.className = 'sort-input cat-order-inp'; oi.dataset.name = name; oi.value = String(c.sort_order ?? 0);
+    tdSort.appendChild(oi);
     const tdName = document.createElement('td'); const bName = document.createElement('b'); bName.textContent = name; tdName.appendChild(bName);
     const tdType = document.createElement('td'); const spanType = document.createElement('span');
     spanType.className = c.has_vod ? 'pill-blue' : 'pill-ok'; spanType.textContent = c.has_vod ? 'VOD/MIX' : 'CANLI'; tdType.appendChild(spanType);
@@ -2174,7 +2351,20 @@ async function loadCats() {
       btn.addEventListener('click', () => catBulk(name, act));
       tdActions.appendChild(btn);
     }
-    tr.append(tdName, tdType, tdDns, tdCount, tdActive, tdActions); tbody.appendChild(tr);
+    tr.append(tdSort, tdName, tdType, tdDns, tdCount, tdActive, tdActions); tbody.appendChild(tr);
+  }
+}
+
+async function saveCategoryOrder() {
+  const items = Array.from(document.querySelectorAll('.cat-order-inp')).map(inp => ({
+    name: inp.dataset.name,
+    sort_order: Number(inp.value || 0)
+  }));
+  if (!items.length) return alert('Kaydedilecek kategori yok.');
+  const res = await api('/api/categories/reorder', { method: 'POST', body: JSON.stringify({ items }) });
+  if (res.ok) {
+    alert('Kategori sıralaması kaydedildi!');
+    loadCats();
   }
 }
 
@@ -2260,6 +2450,9 @@ document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => btn.addEventListe
 document.getElementById('autoReloadChk').addEventListener('change', (e) => toggleAutoReload(e.target.checked));
 document.getElementById('kvBtn').addEventListener('click', clearKvCache);
 document.getElementById('chSearch').addEventListener('input', () => loadChannels(0));
+document.getElementById('saveChOrderBtn').addEventListener('click', () => saveChannelOrder(0));
+document.getElementById('saveVodOrderBtn').addEventListener('click', () => saveChannelOrder(1));
+document.getElementById('saveCatOrderBtn').addEventListener('click', saveCategoryOrder);
 document.getElementById('healthBtn').addEventListener('click', runHealth);
 document.getElementById('bulkDelBtn').addEventListener('click', bulkDelete);
 document.getElementById('addChBtn').addEventListener('click', () => addChannel(0));
