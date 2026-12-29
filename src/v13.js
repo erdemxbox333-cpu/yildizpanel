@@ -1043,6 +1043,140 @@ export default {
         return json({ channels: results || [] });
       }
 
+      // Film / Dizi web sitesi veya JSON/M3U kaynağından VOD listesi çekme
+      if (path === "/api/import-vod-site" && method === "POST") {
+        try {
+          const b = await req.json();
+          const siteUrl = String(b.url || "").trim();
+          const mediaType = b.mediaType === "series" ? "series" : "movie";
+          const defaultGroup = String(b.groupName || (mediaType === "series" ? "Diziler" : "Filmler")).trim();
+          const maxItems = Math.min(400, Math.max(10, Number(b.maxItems || 120)));
+          if (!/^https?:\/\//i.test(siteUrl)) {
+            return json({ ok: false, error: "Geçerli bir http/https film veya dizi sitesi URL girin." }, 400);
+          }
+
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 7000);
+          let res;
+          try {
+            res = await fetch(siteUrl, {
+              headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/json,*/*"
+              },
+              redirect: "follow",
+              signal: ctrl.signal
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+          if (!res.ok) return json({ ok: false, error: `Siteye erişilemedi: HTTP ${res.status}` }, 400);
+          const bodyText = await res.text();
+          const baseOrigin = new URL(siteUrl).origin;
+          const entries = [];
+          const seen = new Set();
+
+          const pushEntry = (title, streamUrl, poster, group) => {
+            const cleanUrl = String(streamUrl || "").trim();
+            if (!/^https?:\/\//i.test(cleanUrl)) return;
+            if (seen.has(cleanUrl)) return;
+            seen.add(cleanUrl);
+            entries.push({
+              name: String(title || "İçerik").replace(/\s+/g, " ").trim().slice(0, 140),
+              stream_url: cleanUrl,
+              logo: String(poster || "").trim(),
+              group_name: group || defaultGroup
+            });
+          };
+
+          // JSON / M3U / Stremio katalog ise doğrudan parse et
+          const trimmed = bodyText.trim();
+          if (trimmed.startsWith("#EXTM3U")) {
+            for (const it of parseM3U(trimmed).slice(0, maxItems)) {
+              pushEntry(it.name, it.stream_url, it.logo, b.groupName || it.group_name || defaultGroup);
+            }
+          } else if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            try {
+              const j = JSON.parse(trimmed);
+              const arr = Array.isArray(j) ? j : (j.metas || j.items || j.movies || j.series || j.data || []);
+              for (const m of arr.slice(0, maxItems)) {
+                const u = extractStreamUrlFromStremioObj(m) || m.stream_url || m.url || "";
+                pushEntry(m.name || m.title, u, m.poster || m.logo || m.image || m.thumbnail || "", b.groupName || m.category || defaultGroup);
+              }
+            } catch {}
+          }
+
+          // HTML ise doğrudan oynatılabilir video/akış linklerini ve sayfa bağlantılarını tara
+          if (!entries.length) {
+            const toAbs = (href) => {
+              try { return new URL(href, siteUrl).href; } catch { return ""; }
+            };
+            // <source> / <video> / .mp4 / .m3u8 / .mkv eşleşmeleri
+            const mediaRegex = /(https?:\/\/[^"'\s<>]+?\.(?:mp4|m3u8|mkv|webm|mpd)(?:\?[^"'\s<>]*)?)/gi;
+            let mm;
+            while ((mm = mediaRegex.exec(bodyText)) && entries.length < maxItems) {
+              const u = mm[1];
+              const fname = decodeURIComponent((u.split("/").pop() || "İçerik").split("?")[0]).replace(/[-_]+/g, " ");
+              pushEntry(fname, u, "", defaultGroup);
+            }
+
+            // Kart/bağlantı tarama (sayfa içi film/dizi linkleri)
+            if (!entries.length) {
+              const anchorRegex = /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+              let am;
+              while ((am = anchorRegex.exec(bodyText)) && entries.length < maxItems) {
+                const abs = toAbs(am[1]);
+                if (!abs || !abs.startsWith(baseOrigin)) continue;
+                const low = abs.toLowerCase();
+                const isCandidate = mediaType === "series"
+                  ? /(dizi|series|episode|bolum|season|show)/i.test(low)
+                  : /(film|movie|watch|izle|hd)/i.test(low);
+                if (!isCandidate) continue;
+                const txt = am[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+                if (!txt || txt.length < 2 || txt.length > 100) continue;
+                const blockStart = Math.max(0, am.index - 220);
+                const block = bodyText.slice(blockStart, am.index + 220);
+                const imgMatch = block.match(/(?:data-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']/i);
+                const poster = imgMatch ? toAbs(imgMatch[1]) : "";
+                pushEntry(txt, abs, poster, defaultGroup);
+              }
+            }
+          }
+
+          if (!entries.length) {
+            return json({
+              ok: false,
+              error: "Bu sitede doğrudan video/akış (.mp4/.m3u8) veya açık katalog bulunamadı (Cloudflare/JS koruması veya embed player olabilir)."
+            }, 400);
+          }
+
+          const existingUrls = new Set();
+          const { results: exRows } = await db.prepare(`SELECT stream_url FROM channels WHERE is_vod = 1`).all();
+          for (const r of exRows || []) existingUrls.add(String(r.stream_url || "").trim());
+
+          const toInsert = [];
+          let dupCount = 0;
+          for (const e of entries) {
+            if (existingUrls.has(e.stream_url)) { dupCount++; continue; }
+            existingUrls.add(e.stream_url);
+            toInsert.push(e);
+          }
+
+          for (let i = 0; i < toInsert.length; i += 50) {
+            const chunk = toInsert.slice(i, i + 50);
+            await db.batch(chunk.map((c, idx) =>
+              db.prepare(`INSERT INTO channels (name, stream_url, logo, group_name, is_vod, is_active, sort_order) VALUES (?, ?, ?, ?, 1, 1, ?)`)
+                .bind(c.name, c.stream_url, c.logo, c.group_name, i + idx)
+            ));
+          }
+          await kvBumpVersion(kv);
+          await addLog(db, "INFO", "VOD_SITE", `${mediaType}: ${toInsert.length} içerik eklendi (${siteUrl})`);
+          return json({ ok: true, imported: toInsert.length, dupCount, mediaType });
+        } catch (err) {
+          return json({ ok: false, error: err.message || "Site tarama hatası" }, 500);
+        }
+      }
+
       if (path === "/api/channels" && method === "POST") {
         const b = await req.json();
         await db.prepare(
@@ -1825,6 +1959,21 @@ function adminHtml() {
       <section id="tab-vod" class="hidden">
         <div class="page-title" style="margin-bottom:12px">VOD Arşivi</div>
         <div class="card">
+          <h3>Web Sitesinden Film / Dizi Listesi Çek (Ayrı Kaynak)</h3>
+          <div class="page-sub" style="margin-bottom:10px">Filmler için bir site/JSON/M3U linki, diziler için ayrı bir site/JSON/M3U linki ekleyip kategoriye göre VOD listesine aktarabilirsiniz.</div>
+          <div class="row">
+            <select id="vodSiteType" style="width:130px">
+              <option value="movie">Filmler</option>
+              <option value="series">Diziler</option>
+            </select>
+            <input id="vodSiteUrl" placeholder="Film veya dizi sitesi / JSON / M3U URL (https://...)" style="flex:1;min-width:260px">
+            <input id="vodSiteGroup" placeholder="Kategori (örn: Filmler / Diziler)" value="Filmler" style="width:190px">
+            <input id="vodSiteLimit" type="number" value="120" min="10" max="400" style="width:90px" title="Maks. kayıt">
+            <button class="btn" id="importVodSiteBtn" type="button">Listeyi Çek & Ekle</button>
+          </div>
+          <div id="vodSiteStatus" style="font-size:12px;color:var(--lime)"></div>
+        </div>
+        <div class="card">
           <div class="row">
             <input id="newVodName" placeholder="Film / Dizi Adı">
             <input id="newVodUrl" placeholder="VOD URL (.mp4 veya .m3u8)" style="flex:1;min-width:240px">
@@ -2221,6 +2370,24 @@ async function saveChannelOrder(isVod) {
   }
 }
 
+async function importVodSite() {
+  const st = document.getElementById('vodSiteStatus');
+  const mediaType = document.getElementById('vodSiteType').value;
+  const urlVal = document.getElementById('vodSiteUrl').value.trim();
+  const groupVal = document.getElementById('vodSiteGroup').value.trim();
+  const limitVal = Number(document.getElementById('vodSiteLimit').value || 120);
+  if (!urlVal) return alert('Film veya dizi sitesi URL girin.');
+  st.textContent = 'Site / kaynak taranıyor...';
+  const d = await api('/api/import-vod-site', {
+    method: 'POST',
+    body: JSON.stringify({ url: urlVal, mediaType, groupName: groupVal, maxItems: limitVal })
+  });
+  st.textContent = d.ok
+    ? (d.imported + ' içerik VOD listesine eklendi (' + (d.dupCount || 0) + ' mükerrer atlandı).')
+    : ('Hata: ' + (d.error || 'Bilinmeyen'));
+  if (d.ok) loadChannels(1);
+}
+
 async function addChannel(isVod) {
   const body = isVod
     ? { name: newVodName.value, stream_url: newVodUrl.value, group_name: newVodGroup.value, logo: (newVodLogo.value || '').trim(), sort_order: Number(newVodOrder.value || 0), is_vod: 1 }
@@ -2464,6 +2631,10 @@ document.getElementById('saveCatOrderBtn').addEventListener('click', saveCategor
 document.getElementById('healthBtn').addEventListener('click', runHealth);
 document.getElementById('bulkDelBtn').addEventListener('click', bulkDelete);
 document.getElementById('addChBtn').addEventListener('click', () => addChannel(0));
+document.getElementById('vodSiteType').addEventListener('change', (e) => {
+  document.getElementById('vodSiteGroup').value = e.target.value === 'series' ? 'Diziler' : 'Filmler';
+});
+document.getElementById('importVodSiteBtn').addEventListener('click', importVodSite);
 document.getElementById('addVodBtn').addEventListener('click', () => addChannel(1));
 document.getElementById('chkAll').addEventListener('change', (e) => document.querySelectorAll('.ch-chk').forEach(c => c.checked = e.target.checked));
 document.getElementById('importM3uBtn').addEventListener('click', importM3U);
