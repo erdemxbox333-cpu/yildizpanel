@@ -1,0 +1,8 @@
+name = "popescu-iptv"
+main = "src/v13.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "yildiz-db"
+database_id = "9f91077b-992f-4c93-94c4-9ffb4132b460"
