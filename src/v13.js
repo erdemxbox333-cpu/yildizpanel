@@ -1658,6 +1658,8 @@ function adminHtml() {
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
   input, select, textarea { background: #0d1012; border: 1px solid var(--border); color: var(--text); padding: 9px 12px; border-radius: 10px; font-size: 12.5px; outline: none; }
   .sort-input { width: 72px; text-align: center; padding: 5px 6px; font-weight: 700; color: var(--lime); }
+  .thumb-img { width: 42px; height: 28px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); background: #0d1012; display: block; }
+  .thumb-vod { width: 32px; height: 44px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); background: #0d1012; display: block; }
   button.btn { background: var(--lime); color: var(--lime-dark); border: none; padding: 8px 15px; border-radius: 99px; cursor: pointer; font-size: 12.5px; font-weight: 700; }
   button.btn.sec { background: #1c2226; border: 1px solid var(--border); color: var(--text); font-weight: 500; }
   button.btn.ok { background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.35); }
@@ -1808,12 +1810,13 @@ function adminHtml() {
             <input id="newChUrl" placeholder="Ana Stream URL (http://...)" style="flex:1;min-width:220px">
             <input id="newChBackup" placeholder="Yedek URL (opsiyonel)">
             <input id="newChGroup" placeholder="Kategori" value="Genel" style="width:130px">
+            <input id="newChLogo" placeholder="Logo / Afiş URL (opsiyonel)" style="flex:1;min-width:190px">
             <input id="newChEpg" placeholder="EPG ID (opsiyonel)" style="width:130px">
             <input id="newChOrder" type="number" value="0" placeholder="Sıra" style="width:80px" title="Sıra numarası">
             <button class="btn" id="addChBtn" type="button">+ Ekle</button>
           </div>
           <table>
-            <thead><tr><th><input type="checkbox" id="chkAll"></th><th>Sıra</th><th>Durum</th><th>Kanal</th><th>Kategori</th><th>EPG ID</th><th>Son HTTP</th><th>İzlenme</th></tr></thead>
+            <thead><tr><th><input type="checkbox" id="chkAll"></th><th>Sıra</th><th>Logo</th><th>Durum</th><th>Kanal</th><th>Kategori</th><th>EPG ID</th><th>Son HTTP</th><th>İzlenme</th></tr></thead>
             <tbody id="chTable"></tbody>
           </table>
         </div>
@@ -1826,11 +1829,12 @@ function adminHtml() {
             <input id="newVodName" placeholder="Film / Dizi Adı">
             <input id="newVodUrl" placeholder="VOD URL (.mp4 veya .m3u8)" style="flex:1;min-width:240px">
             <input id="newVodGroup" placeholder="Kategori" value="Filmler">
+            <input id="newVodLogo" placeholder="Afiş / Poster URL (opsiyonel)" style="flex:1;min-width:200px">
             <input id="newVodOrder" type="number" value="0" placeholder="Sıra" style="width:80px" title="Sıra numarası">
             <button class="btn" id="addVodBtn" type="button">+ VOD Ekle</button>
             <button class="btn ok" id="saveVodOrderBtn" type="button">Sıralamayı Kaydet</button>
           </div>
-          <table><thead><tr><th>Sıra</th><th>Ad</th><th>Kategori</th><th>Kaynak URL</th></tr></thead><tbody id="vodTable"></tbody></table>
+          <table><thead><tr><th>Sıra</th><th>Afiş</th><th>Ad</th><th>Kategori</th><th>Kaynak URL</th></tr></thead><tbody id="vodTable"></tbody></table>
         </div>
       </section>
 
@@ -2175,10 +2179,12 @@ async function loadChannels(isVod) {
       const t0 = document.createElement('td');
       const oi = document.createElement('input'); oi.type = 'number'; oi.className = 'sort-input vod-order-inp'; oi.dataset.id = String(c.id); oi.value = String(c.sort_order ?? 0);
       t0.appendChild(oi);
+      const tImg = document.createElement('td');
+      if (c.logo) { const img = document.createElement('img'); img.src = c.logo; img.className = 'thumb-vod'; img.loading = 'lazy'; img.referrerPolicy = 'no-referrer'; img.onerror = () => img.remove(); tImg.appendChild(img); } else { tImg.textContent = '-'; }
       const t1 = document.createElement('td'); t1.textContent = c.name;
       const t2 = document.createElement('td'); t2.textContent = c.group_name;
       const t3 = document.createElement('td'); t3.textContent = c.stream_url;
-      tr.append(t0, t1, t2, t3); tbody.appendChild(tr);
+      tr.append(t0, tImg, t1, t2, t3); tbody.appendChild(tr);
     }
   } else {
     const tbody = document.getElementById('chTable'); tbody.innerHTML = '';
@@ -2188,13 +2194,15 @@ async function loadChannels(isVod) {
       const tSort = document.createElement('td');
       const oi = document.createElement('input'); oi.type = 'number'; oi.className = 'sort-input ch-order-inp'; oi.dataset.id = String(c.id); oi.value = String(c.sort_order ?? 0);
       tSort.appendChild(oi);
+      const tImg = document.createElement('td');
+      if (c.logo) { const img = document.createElement('img'); img.src = c.logo; img.className = 'thumb-img'; img.loading = 'lazy'; img.referrerPolicy = 'no-referrer'; img.onerror = () => img.remove(); tImg.appendChild(img); } else { tImg.textContent = '-'; }
       const t1 = document.createElement('td'); const sp = document.createElement('span'); sp.className = c.is_active ? 'pill-ok' : 'pill-err'; sp.textContent = c.is_active ? 'AKTİF' : 'PASİF'; t1.appendChild(sp);
       const t2 = document.createElement('td'); t2.textContent = c.name;
       const t3 = document.createElement('td'); t3.textContent = c.group_name;
       const t4 = document.createElement('td'); t4.textContent = c.epg_id || '-';
       const t5 = document.createElement('td'); t5.textContent = String(c.last_status || '-');
       const t6 = document.createElement('td'); t6.textContent = String(c.views || 0);
-      tr.append(t0, tSort, t1, t2, t3, t4, t5, t6); tbody.appendChild(tr);
+      tr.append(t0, tSort, tImg, t1, t2, t3, t4, t5, t6); tbody.appendChild(tr);
     }
   }
 }
@@ -2215,8 +2223,8 @@ async function saveChannelOrder(isVod) {
 
 async function addChannel(isVod) {
   const body = isVod
-    ? { name: newVodName.value, stream_url: newVodUrl.value, group_name: newVodGroup.value, sort_order: Number(newVodOrder.value || 0), is_vod: 1 }
-    : { name: newChName.value, stream_url: newChUrl.value, backup_url: newChBackup.value, group_name: newChGroup.value, epg_id: newChEpg.value, sort_order: Number(newChOrder.value || 0), is_vod: 0 };
+    ? { name: newVodName.value, stream_url: newVodUrl.value, group_name: newVodGroup.value, logo: (newVodLogo.value || '').trim(), sort_order: Number(newVodOrder.value || 0), is_vod: 1 }
+    : { name: newChName.value, stream_url: newChUrl.value, backup_url: newChBackup.value, group_name: newChGroup.value, logo: (newChLogo.value || '').trim(), epg_id: newChEpg.value, sort_order: Number(newChOrder.value || 0), is_vod: 0 };
   await api('/api/channels', { method: 'POST', body: JSON.stringify(body) });
   loadChannels(isVod);
 }
