@@ -1618,7 +1618,7 @@ export default {
         const epg_sources = (await db.prepare(`SELECT * FROM epg_sources`).all()).results || [];
         return json({
           exported_at: new Date().toISOString(),
-          version: "v13_4-v4",
+          version: "v13_4-v4_4",
           channels,
           categories,
           users,
@@ -2602,19 +2602,22 @@ function showEditModal(title, fieldsHtml, onSave) {
   document.getElementById('editModal').classList.remove('hidden');
 }
 
+function escAttr(v) {
+  return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function openChannelEditModal(c, isVod) {
-  const html = `
-    <label style="font-size:12px;color:var(--muted)">Ad<input id="edChName" value="${(c.name || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-    <label style="font-size:12px;color:var(--muted)">Yayın / Stream URL<input id="edChUrl" value="${(c.stream_url || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-    <label style="font-size:12px;color:var(--muted)">Yedek URL<input id="edChBackup" value="${(c.backup_url || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-    <label style="font-size:12px;color:var(--muted)">Logo / Afiş URL<input id="edChLogo" value="${(c.logo || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-    <div class="row" style="margin-bottom:0">
-      <label style="font-size:12px;color:var(--muted);flex:1">Kategori<input id="edChGroup" value="${(c.group_name || 'Genel').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-      <label style="font-size:12px;color:var(--muted);width:130px">EPG ID<input id="edChEpg" value="${(c.epg_id || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-      <label style="font-size:12px;color:var(--muted);width:90px">Sıra<input id="edChOrder" type="number" value="${c.sort_order ?? 0}" style="width:100%;margin-top:4px"></label>
-    </div>
-    <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="edChActive" ${c.is_active ? 'checked' : ''}> Aktif</label>
-  `;
+  const html =
+    '<label style="font-size:12px;color:var(--muted)">Ad<input id="edChName" value="' + escAttr(c.name) + '" style="width:100%;margin-top:4px"></label>' +
+    '<label style="font-size:12px;color:var(--muted)">Yayın / Stream URL<input id="edChUrl" value="' + escAttr(c.stream_url) + '" style="width:100%;margin-top:4px"></label>' +
+    '<label style="font-size:12px;color:var(--muted)">Yedek URL<input id="edChBackup" value="' + escAttr(c.backup_url) + '" style="width:100%;margin-top:4px"></label>' +
+    '<label style="font-size:12px;color:var(--muted)">Logo / Afiş URL<input id="edChLogo" value="' + escAttr(c.logo) + '" style="width:100%;margin-top:4px"></label>' +
+    '<div class="row" style="margin-bottom:0">' +
+      '<label style="font-size:12px;color:var(--muted);flex:1">Kategori<input id="edChGroup" value="' + escAttr(c.group_name || 'Genel') + '" style="width:100%;margin-top:4px"></label>' +
+      '<label style="font-size:12px;color:var(--muted);width:130px">EPG ID<input id="edChEpg" value="' + escAttr(c.epg_id) + '" style="width:100%;margin-top:4px"></label>' +
+      '<label style="font-size:12px;color:var(--muted);width:90px">Sıra<input id="edChOrder" type="number" value="' + escAttr(c.sort_order ?? 0) + '" style="width:100%;margin-top:4px"></label>' +
+    '</div>' +
+    '<label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="edChActive"' + (c.is_active ? ' checked' : '') + '> Aktif</label>';
   showEditModal((isVod ? 'VOD Düzenle: ' : 'Kanal Düzenle: ') + c.name, html, async () => {
     const res = await api('/api/channels/' + c.id, {
       method: 'PUT',
@@ -2636,18 +2639,17 @@ function openChannelEditModal(c, isVod) {
 
 function openUserEditModal(u) {
   const expVal = String(u.expires_at || '').slice(0, 16);
-  const html = `
-    <div class="row" style="margin-bottom:0">
-      <label style="font-size:12px;color:var(--muted);flex:1">Kullanıcı Adı<input id="edUsrName" value="${(u.username || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-      <label style="font-size:12px;color:var(--muted);flex:1">Parola<input id="edUsrPass" value="${(u.password || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-    </div>
-    <div class="row" style="margin-bottom:0">
-      <label style="font-size:12px;color:var(--muted);flex:1">Bitiş Tarih & Saat<input id="edUsrExp" type="datetime-local" value="${expVal}" style="width:100%;margin-top:4px"></label>
-      <label style="font-size:12px;color:var(--muted);width:110px">Limit<input id="edUsrMax" type="number" min="1" value="${u.max_connections || 1}" style="width:100%;margin-top:4px"></label>
-    </div>
-    <label style="font-size:12px;color:var(--muted)">Kısıtlı Gruplar<input id="edUsrGroups" value="${(u.allowed_groups || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-    <label style="font-size:12px;color:var(--muted)">Not<input id="edUsrNotes" value="${(u.notes || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
-  `;
+  const html =
+    '<div class="row" style="margin-bottom:0">' +
+      '<label style="font-size:12px;color:var(--muted);flex:1">Kullanıcı Adı<input id="edUsrName" value="' + escAttr(u.username) + '" style="width:100%;margin-top:4px"></label>' +
+      '<label style="font-size:12px;color:var(--muted);flex:1">Parola<input id="edUsrPass" value="' + escAttr(u.password) + '" style="width:100%;margin-top:4px"></label>' +
+    '</div>' +
+    '<div class="row" style="margin-bottom:0">' +
+      '<label style="font-size:12px;color:var(--muted);flex:1">Bitiş Tarih & Saat<input id="edUsrExp" type="datetime-local" value="' + escAttr(expVal) + '" style="width:100%;margin-top:4px"></label>' +
+      '<label style="font-size:12px;color:var(--muted);width:110px">Limit<input id="edUsrMax" type="number" min="1" value="' + escAttr(u.max_connections || 1) + '" style="width:100%;margin-top:4px"></label>' +
+    '</div>' +
+    '<label style="font-size:12px;color:var(--muted)">Kısıtlı Gruplar<input id="edUsrGroups" value="' + escAttr(u.allowed_groups) + '" style="width:100%;margin-top:4px"></label>' +
+    '<label style="font-size:12px;color:var(--muted)">Not<input id="edUsrNotes" value="' + escAttr(u.notes) + '" style="width:100%;margin-top:4px"></label>';
   showEditModal('Kullanıcı Düzenle: ' + u.username, html, async () => {
     const res = await api('/api/users/' + u.id, {
       method: 'PUT',
@@ -2667,7 +2669,7 @@ function openUserEditModal(u) {
 async function catBulk(name, action) {
   if (action === 'rename') {
     showEditModal('Kategori Adını Değiştir / Taşı',
-      `<label style="font-size:12px;color:var(--muted)">Yeni Kategori Adı<input id="edCatTarget" value="${name.replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>`,
+      '<label style="font-size:12px;color:var(--muted)">Yeni Kategori Adı<input id="edCatTarget" value="' + escAttr(name) + '" style="width:100%;margin-top:4px"></label>',
       async () => {
         const target = document.getElementById('edCatTarget').value.trim();
         if (!target || target === name) return closeEditModal();
@@ -2679,7 +2681,7 @@ async function catBulk(name, action) {
   }
   if (action === 'set_dns') {
     showEditModal('Kategori DNS / Host Ata',
-      `<label style="font-size:12px;color:var(--muted)">DNS / Host<input id="edCatDns" placeholder="ornek.dns.com" style="width:100%;margin-top:4px"></label>`,
+      '<label style="font-size:12px;color:var(--muted)">DNS / Host<input id="edCatDns" placeholder="ornek.dns.com" style="width:100%;margin-top:4px"></label>',
       async () => {
         const target = document.getElementById('edCatDns').value.trim();
         await api('/api/categories/bulk', { method: 'POST', body: JSON.stringify({ name, action, target }) });
