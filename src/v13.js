@@ -1,5 +1,5 @@
 /**
- * Profesyonel IPTV Yönetim Paneli — Cloudflare Workers + D1 (v13.4)
+ * Profesyonel IPTV Yönetim Paneli — Cloudflare Workers + D1 (v13.5)
  * Tam Özellikli: Canlı Kanallar, VOD, M3U/M3U8, Xtream Codes, Stalker/MAG (MAC),
  * Stremio Addon & Manifest Import (Anthology uyumlu), EPG (XMLTV),
  * Kategori Yönetimi, DNS/IP Testi, Otomatik Senkron, Sağlık Taraması, Raporlar
@@ -546,7 +546,7 @@ export default {
     if (path === "/stremio/manifest.json") {
       return json({
         id: "org.popescu.iptv",
-        version: "1.3.4",
+        version: "1.3.5",
         name: "popescu IPTV",
         description: "popescu Cloudflare Workers + D1 Canlı TV & VOD Eklentisi",
         resources: ["catalog", "stream"],
@@ -598,15 +598,69 @@ export default {
     }
 
     // -------------------------------------------------------
-    // D. EPG (XMLTV) ÇIKTISI
+    // D. EPG (XMLTV) ÇIKTISI (Xtream Auth + Harici XMLTV Birleştirme)
     // -------------------------------------------------------
     if (path === "/xmltv.php" || path === "/epg.xml") {
+      const user = url.searchParams.get("username") || "";
+      const pass = url.searchParams.get("password") || "";
+      if (path === "/xmltv.php" && (user || pass)) {
+        const valid = await verifyStreamUser(db, user, pass);
+        if (!valid) return new Response("Unauthorized", { status: 401 });
+      }
+
       const { results: chans } = await db
         .prepare(`SELECT id, name, logo, epg_id FROM channels WHERE is_active = 1 AND is_vod = 0 ORDER BY COALESCE(sort_order, 0) ASC, name ASC LIMIT 2000`)
         .all();
+
+      const validEpgIds = new Set(
+        (chans || []).map((c) => String(c.epg_id || "").trim()).filter(Boolean)
+      );
+
+      const { results: epgSources } = await db
+        .prepare(`SELECT url FROM epg_sources WHERE is_active = 1 ORDER BY id DESC`)
+        .all();
+
+      const cver = await kvGetVersion(kv);
+      const progCacheKey = `epg_progs:${cver}:${(epgSources || []).map((s) => s.url).join("|")}`;
+      let mergedProgrammes = await kvGet(kv, progCacheKey);
+
+      if (!mergedProgrammes) {
+        const progChunks = [];
+        const MAX_PROGRAMMES = 5000;
+        for (const src of epgSources || []) {
+          if (progChunks.length >= MAX_PROGRAMMES) break;
+          const srcUrl = String(src.url || "").trim();
+          if (!/^https?:\/\//i.test(srcUrl)) continue;
+          try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 8000);
+            const r = await fetch(srcUrl, {
+              headers: { "User-Agent": "Mozilla/5.0", "Accept": "application/xml,text/xml,*/*" },
+              redirect: "follow",
+              signal: ctrl.signal
+            });
+            clearTimeout(timer);
+            if (!r.ok) continue;
+            const xml = await r.text();
+            const matches = xml.match(/<programme\b[\s\S]*?<\/programme>/gi) || [];
+            for (const p of matches) {
+              if (progChunks.length >= MAX_PROGRAMMES) break;
+              const chAttr = (p.match(/\bchannel=["']([^"']+)["']/i) || [])[1] || "";
+              if (!validEpgIds.size || validEpgIds.has(chAttr.trim())) {
+                progChunks.push(p);
+              }
+            }
+          } catch {}
+        }
+        mergedProgrammes = progChunks.join("\n");
+        if (mergedProgrammes) {
+          await kvPut(kv, progCacheKey, mergedProgrammes, 3600);
+        }
+      }
+
       const lines = [
         `<?xml version="1.0" encoding="UTF-8"?>`,
-        `<tv generator-info-name="popescu-iptv-v13.4">`
+        `<tv generator-info-name="popescu-iptv-v13.5">`
       ];
       for (const ch of chans || []) {
         const cid = escapeXml(ch.epg_id || `popescu.${ch.id}`);
@@ -615,7 +669,9 @@ export default {
         if (ch.logo) lines.push(`    <icon src="${escapeXml(ch.logo)}" />`);
         lines.push(`  </channel>`);
       }
+      if (mergedProgrammes) lines.push(mergedProgrammes);
       lines.push(`</tv>`);
+
       return new Response(lines.join("\n"), {
         headers: {
           "Content-Type": "application/xml; charset=utf-8",
@@ -1459,12 +1515,14 @@ export default {
       if (path === "/api/epg" && method === "POST") {
         const b = await req.json();
         await db.prepare(`INSERT INTO epg_sources (name, url) VALUES (?, ?)`).bind(b.name || "EPG Kaynak", b.url || "").run();
+        await kvBumpVersion(kv);
         await addLog(db, "INFO", "EPG", `EPG kaynağı eklendi: ${b.name}`);
         return json({ ok: true });
       }
       if (path.startsWith("/api/epg/") && method === "DELETE") {
         const id = Number(path.split("/").pop());
         await db.prepare(`DELETE FROM epg_sources WHERE id = ?`).bind(id).run();
+        await kvBumpVersion(kv);
         return json({ ok: true });
       }
 
@@ -1618,7 +1676,7 @@ export default {
         const epg_sources = (await db.prepare(`SELECT * FROM epg_sources`).all()).results || [];
         return json({
           exported_at: new Date().toISOString(),
-          version: "v13_4-v4_4",
+          version: "v13_5",
           channels,
           categories,
           users,
@@ -1757,7 +1815,7 @@ function adminHtml() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>popescu v13.4 — IPTV Kontrol Paneli</title>
+<title>popescu v13.5 — IPTV Kontrol Paneli</title>
 <style>
   :root {
     --bg: #0b0d0e; --bg-panel: #111416; --card: #15191c; --card-2: #191e22;
@@ -1846,7 +1904,7 @@ function adminHtml() {
       <div class="logo-badge">P</div>
       <div>
         <div style="font-size:20px;font-weight:700">popescu</div>
-        <div style="font-size:11px;color:var(--muted)">IPTV Yönetim Paneli v13.4</div>
+        <div style="font-size:11px;color:var(--muted)">IPTV Yönetim Paneli v13.5</div>
       </div>
     </div>
     <input id="loginUser" placeholder="Kullanıcı adı" value="admin">
@@ -1886,7 +1944,7 @@ function adminHtml() {
       <button class="nav-btn" data-tab="logs" type="button">Logs & Reports</button>
     </div>
     <div class="admin-mini">
-      <div><b>Admin</b><div style="color:var(--muted);font-size:10px">v13.4 · D1 + KV</div></div>
+      <div><b>Admin</b><div style="color:var(--muted);font-size:10px">v13.5 · D1 + KV</div></div>
       <button class="btn sec" style="padding:5px 10px;font-size:11px" id="logoutBtn" type="button">Çıkış</button>
     </div>
   </aside>
@@ -2170,7 +2228,7 @@ function adminHtml() {
     </main>
 
     <footer class="footer">
-      <div>Copyright © <b>popescu</b> Cloudflare Workers + D1 (v13.4)</div>
+      <div>Copyright © <b>popescu</b> Cloudflare Workers + D1 (v13.5)</div>
       <div>Stremio Manifest + EPG + KV Edge</div>
     </footer>
   </div>
