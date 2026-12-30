@@ -1,5 +1,5 @@
 /**
- * Profesyonel IPTV Yönetim Paneli — Cloudflare Workers + D1 (v13.5)
+ * Profesyonel IPTV Yönetim Paneli — Cloudflare Workers + D1 (v13.6)
  * Tam Özellikli: Canlı Kanallar, VOD, M3U/M3U8, Xtream Codes, Stalker/MAG (MAC),
  * Stremio Addon & Manifest Import (Anthology uyumlu), EPG (XMLTV),
  * Kategori Yönetimi, DNS/IP Testi, Otomatik Senkron, Sağlık Taraması, Raporlar
@@ -123,7 +123,8 @@ async function ensureSchema(db) {
     ["server_label", "popescu"],
     ["stalker_portal_enabled", "1"],
     ["xtream_enabled", "1"],
-    ["direct_mode_default", "0"]
+    ["direct_mode_default", "0"],
+    ["stream_buffer_delay_sec", "55"]
   ];
   await db.batch(
     defaults.map(([k, v]) =>
@@ -449,9 +450,178 @@ async function verifyStreamUser(db, username, password) {
 }
 
 // =========================================================
-// 3. PROXY & 302 DIRECT YÖNLENDİRME MOTORU
+// 3. PROXY, 302 DIRECT & HLS 50-60 SN TAMPONLU ÖNBELLEK MOTORU
 // =========================================================
-async function proxyStream(req, db, channel) {
+function resolveStreamUrl(baseUrl, rel) {
+  try {
+    return new URL(rel, baseUrl).href;
+  } catch {
+    return rel;
+  }
+}
+
+function encodeB64Url(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function decodeB64Url(b64) {
+  const norm = String(b64 || "").replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+  const bin = atob(pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function applyHlsDelayAndRewrite(m3u8Text, baseUrl, workerOrigin, delaySec) {
+  const lines = String(m3u8Text || "").split(/\r?\n/);
+  const out = [];
+  const segments = [];
+  let pendingTags = [];
+  let mediaSeq = 0;
+  let targetDuration = 6;
+  let isMaster = false;
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-STREAM-INF:")) {
+      isMaster = true;
+    }
+    if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+      mediaSeq = parseInt(line.split(":")[1] || "0", 10) || 0;
+      continue;
+    }
+    if (line.startsWith("#EXT-X-TARGETDURATION:")) {
+      targetDuration = parseFloat(line.split(":")[1] || "6") || 6;
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith("#EXTINF:")) {
+      const durMatch = line.match(/#EXTINF:([0-9.]+)/);
+      const dur = durMatch ? parseFloat(durMatch[1]) || targetDuration : targetDuration;
+      pendingTags.push({ line, dur });
+      continue;
+    }
+    if (line.startsWith("#")) {
+      if (isMaster || segments.length === 0) out.push(line);
+      else pendingTags.push({ line, dur: 0 });
+      continue;
+    }
+    // URL satırı
+    const absUrl = resolveStreamUrl(baseUrl, line);
+    if (isMaster) {
+      out.push(`${workerOrigin}/proxy/seg?u=${encodeURIComponent(encodeB64Url(absUrl))}&hls=1`);
+      isMaster = false;
+    } else {
+      const dur = pendingTags.reduce((s, t) => s + t.dur, 0) || targetDuration;
+      segments.push({ tags: pendingTags.map((t) => t.line), url: absUrl, dur });
+      pendingTags = [];
+    }
+  }
+
+  // Master playlist ise segment gecikmesi uygulamadan direkt döndür
+  if (segments.length === 0) {
+    return lines
+      .map((raw) => {
+        const l = raw.trim();
+        if (!l || l.startsWith("#")) return l;
+        const absUrl = resolveStreamUrl(baseUrl, l);
+        return `${workerOrigin}/proxy/seg?u=${encodeURIComponent(encodeB64Url(absUrl))}&hls=1`;
+      })
+      .join("\n");
+  }
+
+  // 50-60 sn geriden gelecek şekilde son segmentleri kırp (en az 3 segment bırak)
+  let totalDur = segments.reduce((s, seg) => s + seg.dur, 0);
+  let trimmedCount = 0;
+  let kept = segments;
+
+  if (delaySec > 0 && segments.length > 4) {
+    let dropDur = 0;
+    let cutEnd = segments.length;
+    for (let i = segments.length - 1; i >= 3; i--) {
+      if (dropDur >= delaySec) break;
+      dropDur += segments[i].dur;
+      cutEnd = i;
+    }
+    if (cutEnd >= 3) {
+      kept = segments.slice(0, cutEnd);
+    }
+  }
+
+  out.push(`#EXT-X-MEDIA-SEQUENCE:${mediaSeq + trimmedCount}`);
+  for (const seg of kept) {
+    for (const tag of seg.tags) out.push(tag);
+    out.push(`${workerOrigin}/proxy/seg?u=${encodeURIComponent(encodeB64Url(seg.url))}`);
+  }
+  return out.join("\n");
+}
+
+async function handleBufferedSegmentProxy(req, url, origin) {
+  const b64 = url.searchParams.get("u") || "";
+  const isHls = url.searchParams.get("hls") === "1";
+  if (!b64) return new Response("Missing u", { status: 400 });
+
+  let targetUrl = "";
+  try {
+    targetUrl = decodeB64Url(b64);
+  } catch {
+    return new Response("Invalid URL token", { status: 400 });
+  }
+  if (!/^https?:\/\//i.test(targetUrl)) return new Response("Invalid target", { status: 400 });
+
+  const cache = caches.default;
+  const cacheKey = new Request(url.toString(), { method: "GET" });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    const h = new Headers(cached.headers);
+    h.set("X-Edge-Cache", "HIT");
+    return new Response(cached.body, { status: cached.status, headers: h });
+  }
+
+  const upstream = await fetch(targetUrl, {
+    headers: {
+      "User-Agent": req.headers.get("User-Agent") || "Mozilla/5.0",
+      "Accept": "*/*"
+    },
+    redirect: "follow"
+  });
+  if (!upstream.ok) return new Response("Upstream error", { status: upstream.status });
+
+  const ctype = upstream.headers.get("content-type") || "";
+  if (isHls || targetUrl.toLowerCase().includes(".m3u8") || ctype.includes("mpegurl")) {
+    const txt = await upstream.text();
+    const rewritten = applyHlsDelayAndRewrite(txt, upstream.url || targetUrl, origin, 55);
+    const resp = new Response(rewritten, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+        "Cache-Control": "public, max-age=55, s-maxage=55, stale-while-revalidate=15",
+        "Access-Control-Allow-Origin": "*",
+        "X-Edge-Cache": "MISS",
+        "X-Buffer-Delay": "55s"
+      }
+    });
+    await cache.put(cacheKey, resp.clone());
+    return resp;
+  }
+
+  // Video segmenti (.ts / .m4s / .mp4) — 2 saat Edge önbellek
+  const headers = new Headers();
+  headers.set("Content-Type", ctype || "video/mp2t");
+  headers.set("Cache-Control", "public, max-age=7200, s-maxage=7200, immutable");
+  headers.set("Access-Control-Allow-Origin", "*");
+  headers.set("X-Edge-Cache", "MISS");
+  const resp = new Response(upstream.body, { status: 200, headers });
+  await cache.put(cacheKey, resp.clone());
+  return resp;
+}
+
+async function proxyStream(req, db, channel, settings = {}, origin = "") {
   try {
     await db.prepare(`UPDATE channels SET views = views + 1 WHERE id = ?`).bind(channel.id).run();
   } catch {}
@@ -469,6 +639,47 @@ async function proxyStream(req, db, channel) {
       targetUrl = channel.backup_url;
     }
   }
+
+  const delaySec = Math.max(0, Math.min(180, Number(settings.stream_buffer_delay_sec || 0)));
+  const isM3u8 = targetUrl.toLowerCase().includes(".m3u8");
+
+  // Tamponlu önbellek aktifse ve yayın HLS (.m3u8) ise 50-60 sn gecikmeli & Edge önbellekli sun
+  if (delaySec > 0 && isM3u8 && origin) {
+    const cache = caches.default;
+    const cacheKey = new Request(`${origin}/__buf_m3u8/${channel.id}?d=${delaySec}`, { method: "GET" });
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const h = new Headers(cached.headers);
+      h.set("X-Edge-Cache", "HIT");
+      return new Response(cached.body, { status: 200, headers: h });
+    }
+    try {
+      const r = await fetch(targetUrl, {
+        headers: {
+          "User-Agent": settings.global_user_agent || "Mozilla/5.0",
+          ...(settings.global_referer ? { "Referer": settings.global_referer } : {})
+        },
+        redirect: "follow"
+      });
+      if (r.ok) {
+        const text = await r.text();
+        const rewritten = applyHlsDelayAndRewrite(text, r.url || targetUrl, origin, delaySec);
+        const resp = new Response(rewritten, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+            "Cache-Control": `public, max-age=${Math.min(delaySec, 60)}, s-maxage=${Math.min(delaySec, 60)}, stale-while-revalidate=15`,
+            "Access-Control-Allow-Origin": "*",
+            "X-Edge-Cache": "MISS",
+            "X-Buffer-Delay": `${delaySec}s`
+          }
+        });
+        await cache.put(cacheKey, resp.clone());
+        return resp;
+      }
+    } catch {}
+  }
+
   return Response.redirect(targetUrl, 302);
 }
 
@@ -530,14 +741,19 @@ export default {
     }
 
     // -------------------------------------------------------
-    // B. CANLI YAYIN PROXY
+    // B. CANLI YAYIN PROXY & TAMPONLU HLS SEGMENT ÖNBELLEĞİ
     // -------------------------------------------------------
+    if (path === "/proxy/seg") {
+      return handleBufferedSegmentProxy(req, url, url.origin);
+    }
+
     const streamMatch = path.match(/^\/(?:stream|live)(?:\/[^/]+\/[^/]+)?\/(\d+)(?:\.\w+)?$/);
     if (streamMatch) {
       const id = Number(streamMatch[1]);
       const channel = await db.prepare(`SELECT * FROM channels WHERE id = ? AND is_active = 1`).bind(id).first();
       if (!channel) return new Response("Kanal bulunamadı", { status: 404 });
-      return proxyStream(req, db, channel);
+      const settings = await getSettingsMap(db);
+      return proxyStream(req, db, channel, settings, url.origin);
     }
 
     // -------------------------------------------------------
@@ -546,7 +762,7 @@ export default {
     if (path === "/stremio/manifest.json") {
       return json({
         id: "org.popescu.iptv",
-        version: "1.3.5",
+        version: "1.3.6",
         name: "popescu IPTV",
         description: "popescu Cloudflare Workers + D1 Canlı TV & VOD Eklentisi",
         resources: ["catalog", "stream"],
@@ -660,7 +876,7 @@ export default {
 
       const lines = [
         `<?xml version="1.0" encoding="UTF-8"?>`,
-        `<tv generator-info-name="popescu-iptv-v13.5">`
+        `<tv generator-info-name="popescu-iptv-v13.6">`
       ];
       for (const ch of chans || []) {
         const cid = escapeXml(ch.epg_id || `popescu.${ch.id}`);
@@ -1676,7 +1892,7 @@ export default {
         const epg_sources = (await db.prepare(`SELECT * FROM epg_sources`).all()).results || [];
         return json({
           exported_at: new Date().toISOString(),
-          version: "v13_5",
+          version: "v13_6",
           channels,
           categories,
           users,
@@ -1815,7 +2031,7 @@ function adminHtml() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>popescu v13.5 — IPTV Kontrol Paneli</title>
+<title>popescu v13.6 — IPTV Kontrol Paneli</title>
 <style>
   :root {
     --bg: #0b0d0e; --bg-panel: #111416; --card: #15191c; --card-2: #191e22;
@@ -1904,7 +2120,7 @@ function adminHtml() {
       <div class="logo-badge">P</div>
       <div>
         <div style="font-size:20px;font-weight:700">popescu</div>
-        <div style="font-size:11px;color:var(--muted)">IPTV Yönetim Paneli v13.5</div>
+        <div style="font-size:11px;color:var(--muted)">IPTV Yönetim Paneli v13.6</div>
       </div>
     </div>
     <input id="loginUser" placeholder="Kullanıcı adı" value="admin">
@@ -1944,7 +2160,7 @@ function adminHtml() {
       <button class="nav-btn" data-tab="logs" type="button">Logs & Reports</button>
     </div>
     <div class="admin-mini">
-      <div><b>Admin</b><div style="color:var(--muted);font-size:10px">v13.5 · D1 + KV</div></div>
+      <div><b>Admin</b><div style="color:var(--muted);font-size:10px">v13.6 · D1 + KV</div></div>
       <button class="btn sec" style="padding:5px 10px;font-size:11px" id="logoutBtn" type="button">Çıkış</button>
     </div>
   </aside>
@@ -2217,6 +2433,7 @@ function adminHtml() {
           <label style="font-size:12px;color:var(--muted)">Varsayılan Referer<input id="setRef" style="width:100%;margin-top:4px"></label>
           <label style="font-size:12px;color:var(--muted)">Admin Kullanıcı Adı<input id="setAdminU" style="width:100%;margin-top:4px"></label>
           <label style="font-size:12px;color:var(--muted)">Admin Parola<input id="setAdminP" type="password" style="width:100%;margin-top:4px"></label>
+          <label style="font-size:12px;color:var(--muted)">HLS Tampon / Önbellek Gecikmesi (saniye, 0 = kapalı, önerilen: 55)<input id="setBufferDelay" type="number" min="0" max="180" value="55" style="width:100%;margin-top:4px"></label>
           <button class="btn" id="saveSetBtn" type="button">Ayarları Kaydet</button>
         </div>
       </section>
@@ -2228,7 +2445,7 @@ function adminHtml() {
     </main>
 
     <footer class="footer">
-      <div>Copyright © <b>popescu</b> Cloudflare Workers + D1 (v13.5)</div>
+      <div>Copyright © <b>popescu</b> Cloudflare Workers + D1 (v13.6)</div>
       <div>Stremio Manifest + EPG + KV Edge</div>
     </footer>
   </div>
@@ -2793,8 +3010,8 @@ async function loadDns() { dnsTable.innerHTML = ((await api('/api/dns')).hosts |
 async function testDns() { await api('/api/dns', { method: 'POST', body: JSON.stringify({ host: dnsHost.value, label: dnsLabel.value }) }); loadDns(); }
 async function loadSync() { syncTable.innerHTML = ((await api('/api/sync')).sources || []).map(s => '<tr><td>' + s.name + '</td><td>' + s.url + '</td><td><span class="pill-ok">AKTİF</span></td></tr>').join(''); }
 async function addSync() { await api('/api/sync', { method: 'POST', body: JSON.stringify({ name: syncName.value, url: syncUrl.value }) }); loadSync(); }
-async function loadSettings() { const s = (await api('/api/settings')).settings || {}; setUA.value = s.global_user_agent || ''; setRef.value = s.global_referer || ''; setAdminU.value = s.admin_user || 'admin'; setAdminP.value = s.admin_pass || ''; }
-async function saveSettings() { await api('/api/settings', { method: 'POST', body: JSON.stringify({ global_user_agent: setUA.value, global_referer: setRef.value, admin_user: setAdminU.value, admin_pass: setAdminP.value }) }); alert('Kaydedildi.'); }
+async function loadSettings() { const s = (await api('/api/settings')).settings || {}; setUA.value = s.global_user_agent || ''; setRef.value = s.global_referer || ''; setAdminU.value = s.admin_user || 'admin'; setAdminP.value = s.admin_pass || ''; setBufferDelay.value = s.stream_buffer_delay_sec ?? '55'; }
+async function saveSettings() { await api('/api/settings', { method: 'POST', body: JSON.stringify({ global_user_agent: setUA.value, global_referer: setRef.value, admin_user: setAdminU.value, admin_pass: setAdminP.value, stream_buffer_delay_sec: String(setBufferDelay.value || 0) }) }); alert('Kaydedildi.'); }
 async function loadLogs() { logsTable.innerHTML = ((await api('/api/logs')).logs || []).map(l => '<tr><td>' + l.created_at + '</td><td>' + l.level + '</td><td>' + l.module + '</td><td>' + l.message + '</td></tr>').join(''); }
 
 function initPanel() {
