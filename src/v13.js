@@ -1486,7 +1486,30 @@ export default {
         return json({ ok: true });
       }
 
-      if (path.startsWith("/api/users/") && method === "DELETE") {
+      const userMatch = path.match(/^\/api\/users\/(\d+)$/);
+      if (userMatch && method === "PUT") {
+        const id = Number(userMatch[1]);
+        const b = await req.json();
+        const existing = await db.prepare(`SELECT * FROM users WHERE id = ?`).bind(id).first();
+        if (!existing) return json({ ok: false, error: "Kullanıcı bulunamadı" }, 404);
+        await db.prepare(
+          `UPDATE users SET username = ?, password = ?, mac_address = ?, max_connections = ?, expires_at = ?, allowed_groups = ?, notes = ?, is_active = ? WHERE id = ?`
+        ).bind(
+          b.username ?? existing.username,
+          b.password ?? existing.password,
+          b.mac_address !== undefined ? normalizeMac(b.mac_address) : existing.mac_address,
+          Number(b.max_connections ?? existing.max_connections ?? 1),
+          b.expires_at !== undefined ? String(b.expires_at || "") : existing.expires_at,
+          b.allowed_groups !== undefined ? String(b.allowed_groups || "") : existing.allowed_groups,
+          b.notes !== undefined ? String(b.notes || "") : existing.notes,
+          b.is_active === undefined ? existing.is_active : (b.is_active ? 1 : 0),
+          id
+        ).run();
+        await addLog(db, "INFO", "USERS", `Kullanıcı güncellendi #${id}`);
+        return json({ ok: true });
+      }
+
+            if (path.startsWith("/api/users/") && method === "DELETE") {
         const id = Number(path.split("/").pop());
         await db.prepare(`DELETE FROM users WHERE id = ?`).bind(id).run();
         return json({ ok: true });
@@ -1595,7 +1618,7 @@ export default {
         const epg_sources = (await db.prepare(`SELECT * FROM epg_sources`).all()).results || [];
         return json({
           exported_at: new Date().toISOString(),
-          version: "v13_4",
+          version: "v13_4-v4",
           channels,
           categories,
           users,
@@ -1950,7 +1973,7 @@ function adminHtml() {
             <button class="btn" id="addChBtn" type="button">+ Ekle</button>
           </div>
           <table>
-            <thead><tr><th><input type="checkbox" id="chkAll"></th><th>Sıra</th><th>Logo</th><th>Durum</th><th>Kanal</th><th>Kategori</th><th>EPG ID</th><th>Son HTTP</th><th>İzlenme</th></tr></thead>
+            <thead><tr><th><input type="checkbox" id="chkAll"></th><th>Sıra</th><th>Logo</th><th>Durum</th><th>Kanal</th><th>Kategori</th><th>EPG ID</th><th>Son HTTP</th><th>İzlenme</th><th>İşlem</th></tr></thead>
             <tbody id="chTable"></tbody>
           </table>
         </div>
@@ -1983,7 +2006,7 @@ function adminHtml() {
             <button class="btn" id="addVodBtn" type="button">+ VOD Ekle</button>
             <button class="btn ok" id="saveVodOrderBtn" type="button">Sıralamayı Kaydet</button>
           </div>
-          <table><thead><tr><th>Sıra</th><th>Afiş</th><th>Ad</th><th>Kategori</th><th>Kaynak URL</th></tr></thead><tbody id="vodTable"></tbody></table>
+          <table><thead><tr><th>Sıra</th><th>Afiş</th><th>Ad</th><th>Kategori</th><th>Kaynak URL</th><th>İşlem</th></tr></thead><tbody id="vodTable"></tbody></table>
         </div>
       </section>
 
@@ -2051,7 +2074,7 @@ function adminHtml() {
             <input id="xtUser" placeholder="Kullanıcı adı">
             <input id="xtPass" placeholder="Parola">
             <input id="xtMax" type="number" value="1" min="1" style="width:90px">
-            <input id="xtExp" type="date">
+            <input id="xtExp" type="datetime-local" title="Bitiş tarihi ve saati">
             <input id="xtGroups" placeholder="Kısıtlı gruplar">
             <button class="btn" id="addXtBtn" type="button">+ Oluştur</button>
           </div>
@@ -2153,6 +2176,20 @@ function adminHtml() {
   </div>
 </div>
 
+
+<div id="editModal" class="hidden" style="position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:120;display:flex;align-items:center;justify-content:center;padding:16px">
+  <div class="card" style="width:100%;max-width:540px;margin:0;background:var(--card-2);border:1px solid var(--border)">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+      <h3 id="editModalTitle" style="margin:0">Düzenle</h3>
+      <button class="btn sec sm" id="closeEditModalBtn" type="button">✕</button>
+    </div>
+    <div id="editModalBody" style="display:flex;flex-direction:column;gap:10px"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:14px;margin-bottom:0">
+      <button class="btn sec" id="cancelEditModalBtn" type="button">İptal</button>
+      <button class="btn" id="saveEditModalBtn" type="button">Kaydet</button>
+    </div>
+  </div>
+</div>
 <script>
 let reloadTimer = null;
 
@@ -2333,7 +2370,11 @@ async function loadChannels(isVod) {
       const t1 = document.createElement('td'); t1.textContent = c.name;
       const t2 = document.createElement('td'); t2.textContent = c.group_name;
       const t3 = document.createElement('td'); t3.textContent = c.stream_url;
-      tr.append(t0, tImg, t1, t2, t3); tbody.appendChild(tr);
+      const t4 = document.createElement('td');
+      const eBtn = document.createElement('button'); eBtn.className = 'btn sec sm'; eBtn.type = 'button'; eBtn.textContent = 'Düzenle';
+      eBtn.addEventListener('click', () => openChannelEditModal(c, 1));
+      t4.appendChild(eBtn);
+      tr.append(t0, tImg, t1, t2, t3, t4); tbody.appendChild(tr);
     }
   } else {
     const tbody = document.getElementById('chTable'); tbody.innerHTML = '';
@@ -2351,7 +2392,11 @@ async function loadChannels(isVod) {
       const t4 = document.createElement('td'); t4.textContent = c.epg_id || '-';
       const t5 = document.createElement('td'); t5.textContent = String(c.last_status || '-');
       const t6 = document.createElement('td'); t6.textContent = String(c.views || 0);
-      tr.append(t0, tSort, tImg, t1, t2, t3, t4, t5, t6); tbody.appendChild(tr);
+      const t7 = document.createElement('td');
+      const eBtn = document.createElement('button'); eBtn.className = 'btn sec sm'; eBtn.type = 'button'; eBtn.textContent = 'Düzenle';
+      eBtn.addEventListener('click', () => openChannelEditModal(c, 0));
+      t7.appendChild(eBtn);
+      tr.append(t0, tSort, tImg, t1, t2, t3, t4, t5, t6, t7); tbody.appendChild(tr);
     }
   }
 }
@@ -2462,10 +2507,12 @@ async function loadUsers() {
     const copyBtn = document.createElement('button'); copyBtn.className = 'btn sec'; copyBtn.type = 'button'; copyBtn.textContent = 'M3U Kopyala';
     copyBtn.addEventListener('click', () => copyTextValue(location.origin + '/get.php?username=' + encodeURIComponent(u.username) + '&password=' + encodeURIComponent(u.password)));
     tdL.appendChild(copyBtn);
-    const tdA = document.createElement('td');
+    const tdA = document.createElement('td'); tdA.style.display = 'flex'; tdA.style.gap = '6px';
+    const edBtn = document.createElement('button'); edBtn.className = 'btn sec'; edBtn.type = 'button'; edBtn.textContent = 'Düzenle';
+    edBtn.addEventListener('click', () => openUserEditModal(u));
     const delBtn = document.createElement('button'); delBtn.className = 'btn danger'; delBtn.type = 'button'; delBtn.textContent = 'Sil';
     delBtn.addEventListener('click', () => delUser(u.id));
-    tdA.appendChild(delBtn);
+    tdA.append(edBtn, delBtn);
     tr.append(tdU, tdP, tdM, tdE, tdL, tdA); xtBody.appendChild(tr);
   }
 
@@ -2543,12 +2590,106 @@ async function saveCategoryOrder() {
   }
 }
 
+let editModalSaveHandler = null;
+function closeEditModal() {
+  document.getElementById('editModal').classList.add('hidden');
+  editModalSaveHandler = null;
+}
+function showEditModal(title, fieldsHtml, onSave) {
+  document.getElementById('editModalTitle').textContent = title;
+  document.getElementById('editModalBody').innerHTML = fieldsHtml;
+  editModalSaveHandler = onSave;
+  document.getElementById('editModal').classList.remove('hidden');
+}
+
+function openChannelEditModal(c, isVod) {
+  const html = `
+    <label style="font-size:12px;color:var(--muted)">Ad<input id="edChName" value="${(c.name || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+    <label style="font-size:12px;color:var(--muted)">Yayın / Stream URL<input id="edChUrl" value="${(c.stream_url || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+    <label style="font-size:12px;color:var(--muted)">Yedek URL<input id="edChBackup" value="${(c.backup_url || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+    <label style="font-size:12px;color:var(--muted)">Logo / Afiş URL<input id="edChLogo" value="${(c.logo || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+    <div class="row" style="margin-bottom:0">
+      <label style="font-size:12px;color:var(--muted);flex:1">Kategori<input id="edChGroup" value="${(c.group_name || 'Genel').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+      <label style="font-size:12px;color:var(--muted);width:130px">EPG ID<input id="edChEpg" value="${(c.epg_id || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+      <label style="font-size:12px;color:var(--muted);width:90px">Sıra<input id="edChOrder" type="number" value="${c.sort_order ?? 0}" style="width:100%;margin-top:4px"></label>
+    </div>
+    <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="edChActive" ${c.is_active ? 'checked' : ''}> Aktif</label>
+  `;
+  showEditModal((isVod ? 'VOD Düzenle: ' : 'Kanal Düzenle: ') + c.name, html, async () => {
+    const res = await api('/api/channels/' + c.id, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: document.getElementById('edChName').value.trim(),
+        stream_url: document.getElementById('edChUrl').value.trim(),
+        backup_url: document.getElementById('edChBackup').value.trim(),
+        logo: document.getElementById('edChLogo').value.trim(),
+        group_name: document.getElementById('edChGroup').value.trim() || 'Genel',
+        epg_id: document.getElementById('edChEpg').value.trim(),
+        sort_order: Number(document.getElementById('edChOrder').value || 0),
+        is_vod: isVod ? 1 : 0,
+        is_active: document.getElementById('edChActive').checked ? 1 : 0
+      })
+    });
+    if (res.ok) { closeEditModal(); loadChannels(isVod); }
+  });
+}
+
+function openUserEditModal(u) {
+  const expVal = String(u.expires_at || '').slice(0, 16);
+  const html = `
+    <div class="row" style="margin-bottom:0">
+      <label style="font-size:12px;color:var(--muted);flex:1">Kullanıcı Adı<input id="edUsrName" value="${(u.username || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+      <label style="font-size:12px;color:var(--muted);flex:1">Parola<input id="edUsrPass" value="${(u.password || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+    </div>
+    <div class="row" style="margin-bottom:0">
+      <label style="font-size:12px;color:var(--muted);flex:1">Bitiş Tarih & Saat<input id="edUsrExp" type="datetime-local" value="${expVal}" style="width:100%;margin-top:4px"></label>
+      <label style="font-size:12px;color:var(--muted);width:110px">Limit<input id="edUsrMax" type="number" min="1" value="${u.max_connections || 1}" style="width:100%;margin-top:4px"></label>
+    </div>
+    <label style="font-size:12px;color:var(--muted)">Kısıtlı Gruplar<input id="edUsrGroups" value="${(u.allowed_groups || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+    <label style="font-size:12px;color:var(--muted)">Not<input id="edUsrNotes" value="${(u.notes || '').replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>
+  `;
+  showEditModal('Kullanıcı Düzenle: ' + u.username, html, async () => {
+    const res = await api('/api/users/' + u.id, {
+      method: 'PUT',
+      body: JSON.stringify({
+        username: document.getElementById('edUsrName').value.trim(),
+        password: document.getElementById('edUsrPass').value.trim(),
+        expires_at: document.getElementById('edUsrExp').value,
+        max_connections: Number(document.getElementById('edUsrMax').value || 1),
+        allowed_groups: document.getElementById('edUsrGroups').value.trim(),
+        notes: document.getElementById('edUsrNotes').value.trim()
+      })
+    });
+    if (res.ok) { closeEditModal(); loadUsers(); }
+  });
+}
+
 async function catBulk(name, action) {
-  let target = '';
-  if (action === 'rename') { target = prompt('"' + name + '" yeni ad:', name); if (!target || target === name) return; }
-  else if (action === 'set_dns') { target = prompt('"' + name + '" DNS/Host:', ''); if (target === null) return; }
-  else if (action === 'delete' && !confirm('"' + name + '" silinsin mi?')) return;
-  await api('/api/categories/bulk', { method: 'POST', body: JSON.stringify({ name, action, target }) });
+  if (action === 'rename') {
+    showEditModal('Kategori Adını Değiştir / Taşı',
+      `<label style="font-size:12px;color:var(--muted)">Yeni Kategori Adı<input id="edCatTarget" value="${name.replace(/"/g, '&quot;')}" style="width:100%;margin-top:4px"></label>`,
+      async () => {
+        const target = document.getElementById('edCatTarget').value.trim();
+        if (!target || target === name) return closeEditModal();
+        await api('/api/categories/bulk', { method: 'POST', body: JSON.stringify({ name, action, target }) });
+        closeEditModal(); loadCats();
+      }
+    );
+    return;
+  }
+  if (action === 'set_dns') {
+    showEditModal('Kategori DNS / Host Ata',
+      `<label style="font-size:12px;color:var(--muted)">DNS / Host<input id="edCatDns" placeholder="ornek.dns.com" style="width:100%;margin-top:4px"></label>`,
+      async () => {
+        const target = document.getElementById('edCatDns').value.trim();
+        await api('/api/categories/bulk', { method: 'POST', body: JSON.stringify({ name, action, target }) });
+        closeEditModal(); loadCats();
+      }
+    );
+    return;
+  }
+  if (action === 'delete' && !confirm('"' + name + '" silinsin mi?')) return;
+  await api('/api/categories/bulk', { method: 'POST', body: JSON.stringify({ name, action, target: '' }) });
   loadCats();
 }
 
@@ -2647,6 +2788,9 @@ document.getElementById('importBkBtn').addEventListener('click', importBackup);
 document.getElementById('testDnsBtn').addEventListener('click', testDns);
 document.getElementById('addSyncBtn').addEventListener('click', addSync);
 document.getElementById('saveSetBtn').addEventListener('click', saveSettings);
+document.getElementById('closeEditModalBtn').addEventListener('click', closeEditModal);
+document.getElementById('cancelEditModalBtn').addEventListener('click', closeEditModal);
+document.getElementById('saveEditModalBtn').addEventListener('click', () => { if (editModalSaveHandler) editModalSaveHandler(); });
 document.querySelectorAll('.copy-target').forEach(btn => btn.addEventListener('click', () => copyTextValue(document.getElementById(btn.dataset.target).textContent)));
 
 api('/api/stats').then(() => {
