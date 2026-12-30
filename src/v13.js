@@ -1,6 +1,6 @@
 /**
  * Profesyonel IPTV Yönetim Paneli — Cloudflare Workers + D1 (v13.7)
- * Tam Özellikli: Canlı Kanallar, VOD, M3U/M3U8, Xtream Codes, Stalker/MAG (MAC),
+ * Tam Özellikli: Canlı Kanallar, VOD, M3U/M3U8, MPEG-TS (.ts), Xtream Codes, Stalker/MAG (MAC),
  * Stremio Addon & Manifest Import (Anthology uyumlu), EPG (XMLTV),
  * Kategori Yönetimi, DNS/IP Testi, Otomatik Senkron, Sağlık Taraması, Raporlar
  * + Kategori, Canlı Kanal ve VOD Sıralama (sort_order) Desteği.
@@ -676,6 +676,8 @@ export default {
       const user = url.searchParams.get("username");
       const pass = url.searchParams.get("password");
       const direct = url.searchParams.get("direct") === "1";
+      const outputFormat = String(url.searchParams.get("output") || url.searchParams.get("format") || "").toLowerCase();
+      const useTs = outputFormat === "ts" || outputFormat === "mpegts" || outputFormat === "mpeg-ts";
       const listSlug = customM3uMatch ? customM3uMatch[1] : (url.searchParams.get("list") || "");
 
       let allowedGroupsStr = "";
@@ -699,7 +701,7 @@ export default {
       }
 
       const cver = await kvGetVersion(kv);
-      const cacheKey = `m3u:${cver}:${listSlug || "all"}:${direct ? "d" : "p"}:${includeVod}:${allowedGroupsStr}`;
+      const cacheKey = `m3u:${cver}:${listSlug || "all"}:${direct ? "d" : "p"}:${useTs ? "ts" : "auto"}:${includeVod}:${allowedGroupsStr}:${channelIdsStr}`;
       const cachedM3u = await kvGet(kv, cacheKey);
       if (cachedM3u) {
         return new Response(cachedM3u, {
@@ -727,7 +729,9 @@ export default {
       const lines = [`#EXTM3U x-tvg-url="${url.origin}/epg.xml"`];
       for (const ch of filtered) {
         const isVod = Number(ch.is_vod) === 1;
-        const link = direct || isVod ? ch.stream_url : `${url.origin}/stream/${ch.id}`;
+        const link = direct || isVod
+          ? ch.stream_url
+          : `${url.origin}/stream/${ch.id}${useTs ? ".ts" : ""}`;
         const grp = isVod ? `VOD | ${ch.group_name || "Filmler"}` : (ch.group_name || "Genel");
         lines.push(`#EXTINF:-1 tvg-id="${ch.epg_id || ""}" tvg-logo="${ch.logo || ""}" group-title="${grp}",${ch.name}`);
         lines.push(link);
@@ -753,6 +757,8 @@ export default {
       const password = url.searchParams.get("password") || "";
       const action = url.searchParams.get("action") || "";
       const direct = url.searchParams.get("direct") === "1";
+      const outputFormat = String(url.searchParams.get("output") || url.searchParams.get("format") || "").toLowerCase();
+      const useTs = outputFormat === "ts" || outputFormat === "mpegts" || outputFormat === "mpeg-ts";
 
       const user = await verifyStreamUser(db, username, password);
       if (!user) return json({ user_info: { auth: 0 } }, 401);
@@ -822,7 +828,7 @@ export default {
 
       if (action === "get_live_streams") {
         const cver = await kvGetVersion(kv);
-        const ck = `xt_live_streams:${cver}:${listSlug || "all"}:${direct ? "d" : "p"}:${effAgStr}:${cidsStr}`;
+        const ck = `xt_live_streams:${cver}:${listSlug || "all"}:${direct ? "d" : "p"}:${useTs ? "ts" : "auto"}:${effAgStr}:${cidsStr}`;
         const cached = await kvGet(kv, ck);
         if (cached) return new Response(cached, { headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "X-Cache": "HIT-KV" } });
         const catOrderMap = await getCategoryOrderMap(db);
@@ -845,7 +851,7 @@ export default {
           stream_icon: ch.logo || "",
           epg_channel_id: ch.epg_id || "",
           category_id: catMap[ch.group_name || "Genel"] || "1",
-          direct_source: direct ? ch.stream_url : `${url.origin}/stream/${ch.id}`
+          direct_source: direct ? ch.stream_url : `${url.origin}/stream/${ch.id}${useTs ? ".ts" : ""}`
         })));
         await kvPut(kv, ck, payload, 300);
         return new Response(payload, { headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "X-Cache": kv ? "MISS-KV" : "NO-KV" } });
